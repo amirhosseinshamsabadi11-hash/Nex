@@ -7,6 +7,10 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    defaults:
+      run:
+        working-directory: nexus_flutter
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -17,15 +21,72 @@ jobs:
           channel: stable
 
       - name: Generate Android platform files
-        working-directory: nexus_flutter
         run: flutter create --platforms=android .
 
+      - name: Set app compile SDK to 35
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
+
+          if kts.exists():
+              content = kts.read_text()
+              content = content.replace(
+                  "compileSdk = flutter.compileSdkVersion",
+                  "compileSdk = 35"
+              )
+              kts.write_text(content)
+          elif groovy.exists():
+              content = groovy.read_text()
+              content = content.replace(
+                  "compileSdkVersion flutter.compileSdkVersion",
+                  "compileSdkVersion 35"
+              )
+              content = content.replace(
+                  "compileSdk flutter.compileSdkVersion",
+                  "compileSdk 35"
+              )
+              groovy.write_text(content)
+          else:
+              raise SystemExit("Could not find app Gradle file")
+          PY
+
       - name: Get dependencies
-        working-directory: nexus_flutter
         run: flutter pub get
 
+      - name: Set flutter_webrtc compile SDK to 35
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          cache = Path.home() / ".pub-cache"
+          candidates = list(cache.glob("hosted/pub.dev/flutter_webrtc-*/android/build.gradle"))
+          candidates += list(cache.glob("hosted/pub.dev/flutter_webrtc-*/android/build.gradle.kts"))
+
+          if not candidates:
+              raise SystemExit("Could not find flutter_webrtc Gradle file in pub cache")
+
+          for path in candidates:
+              content = path.read_text()
+              updated = content
+              for old, new in [
+                  ("compileSdkVersion 31", "compileSdkVersion 35"),
+                  ("compileSdk 31", "compileSdk 35"),
+                  ("compileSdkVersion = 31", "compileSdkVersion = 35"),
+                  ("compileSdk = 31", "compileSdk = 35"),
+              ]:
+                  updated = updated.replace(old, new)
+
+              if updated == content:
+                  print(f"No matching compileSdk 31 setting found in {path}")
+              else:
+                  path.write_text(updated)
+                  print(f"Updated compile SDK in {path}")
+          PY
+
       - name: Build APK
-        working-directory: nexus_flutter
         run: flutter build apk --debug
 
       - name: Upload APK
