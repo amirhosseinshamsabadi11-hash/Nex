@@ -1,67 +1,32 @@
-name: Build Android APK
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
 
-on:
-  workflow_dispatch:
+    <application
+        android:label="Nexus Messenger"
+        android:name="${applicationName}"
+        android:icon="@mipmap/ic_launcher">
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
 
-    defaults:
-      run:
-        working-directory: nexus_flutter
+            <meta-data
+                android:name="io.flutter.embedding.android.NormalTheme"
+                android:resource="@style/NormalTheme" />
 
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
 
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-
-      - name: Generate Android platform files
-        run: flutter create --platforms=android .
-
-      - name: Set Android compile SDK
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          kts = Path("android/app/build.gradle.kts")
-          groovy = Path("android/app/build.gradle")
-
-          if kts.exists():
-              content = kts.read_text()
-              content = content.replace(
-                  "compileSdk = flutter.compileSdkVersion",
-                  "compileSdk = 35"
-              )
-              kts.write_text(content)
-          elif groovy.exists():
-              content = groovy.read_text()
-              content = content.replace(
-                  "compileSdkVersion flutter.compileSdkVersion",
-                  "compileSdkVersion 35"
-              )
-              content = content.replace(
-                  "compileSdk flutter.compileSdkVersion",
-                  "compileSdk 35"
-              )
-              groovy.write_text(content)
-          else:
-              raise SystemExit("Could not find app Gradle file")
-          PY
-
-      - name: Get dependencies
-        run: flutter pub get
-
-      - name: Build APK
-        run: flutter build apk --debug
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: nexus-debug-apk
-          path: nexus_flutter/build/app/outputs/flutter-apk/app-debug.apk
-          retention-days: 7
+        <meta-data
+            android:name="flutterEmbedding"
+            android:value="2" />
+    </application>
+</manifest>
