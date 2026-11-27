@@ -1,1 +1,36 @@
+name: Build Android APK
 
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Generate Android platform files
+        working-directory: nexus_flutter
+        run: flutter create --platforms=android .
+
+      - name: Get dependencies
+        working-directory: nexus_flutter
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: nexus_flutter
+        run: flutter build apk --debug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-debug-apk
+          path: nexus_flutter/build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 7
