@@ -1,5 +1,5 @@
 name: nexus_messenger
- description: "Nexus Messenger - manual-link WebRTC P2P prototype"
+description: "Nexus Messenger - manual-link WebRTC P2P prototype"
 publish_to: 'none'
 version: 0.1.0+1
 
