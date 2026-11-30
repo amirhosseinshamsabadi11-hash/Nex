@@ -1,5 +1,8 @@
 import 'dart:convert';
-import 'dart:io' show gzip;
+import 'dart:io' show gzip, File, Directory;
+import 'dart:typed_data';
+import 'package:image_picker/image_picker.dart';
+import 'package:video_player/video_player.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -55,6 +58,10 @@ class _ChatPageState extends State<ChatPage> {
   final ScrollController _scroll = ScrollController();
 
   final List<_ChatMessage> _messages = [];
+  final Map<String, _IncomingMedia> _incomingMedia = {};
+  final ImagePicker _picker = ImagePicker();
+  static const int _maxMediaBytes = 6 * 1024 * 1024;
+  static const int _chunkChars = 12000;
 
   String _status = 'Not connected';
   String? _lastInvite;
@@ -94,21 +101,19 @@ class _ChatPageState extends State<ChatPage> {
 
     channel.onMessage = (data) {
       if (!mounted) return;
-
-      setState(() {
-        _messages.add(_ChatMessage(data.text, false));
-      });
-
+      final text = data.text;
+      if (text.startsWith('NEXUS_MEDIA:')) {
+        _handleMediaPacket(text.substring('NEXUS_MEDIA:'.length));
+        return;
+      }
+      setState(() => _messages.add(_ChatMessage(text, false)));
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text('New message: ${data.text}'),
-            duration: const Duration(seconds: 3),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-
+        ..showSnackBar(SnackBar(
+          content: const Text('New message received'),
+          duration: const Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ));
       _scrollToBottom();
     };
   }
@@ -322,6 +327,14 @@ class _ChatPageState extends State<ChatPage> {
                     dataModuleShape: QrDataModuleShape.square,
                     color: Colors.black,
                   ),
+                  errorStateBuilder: (context, error) => SizedBox(
+                    width: 280, height: 280,
+                    child: Center(child: Text(
+                      'QR could not be generated. The connection code may be too long.\n\n$error\n\nLength: ${value.length}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.black),
+                    )),
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
@@ -405,6 +418,68 @@ class _ChatPageState extends State<ChatPage> {
       }
     } catch (e) {
       _showError('Could not copy the link:\n$e');
+    }
+  }
+
+  Future<void> _pickAndSendMedia() async {
+    if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) {
+      _showError('Connect to the other device before sending media.');
+      return;
+    }
+    try {
+      final picked = await _picker.pickMedia();
+      if (picked == null) return;
+      final file = File(picked.path);
+      final bytes = await file.readAsBytes();
+      if (bytes.length > _maxMediaBytes) {
+        _showError('File is larger than 6 MB. Choose a smaller file.');
+        return;
+      }
+      final name = picked.name;
+      final lower = name.toLowerCase();
+      final mime = lower.endsWith('.gif') ? 'image/gif'
+          : (lower.endsWith('.png') ? 'image/png'
+          : (lower.endsWith('.webp') ? 'image/webp'
+          : (lower.endsWith('.mp4') || lower.endsWith('.m4v') ? 'video/mp4'
+          : (lower.endsWith('.mov') ? 'video/quicktime' : 'image/jpeg'))));
+      final id = '${DateTime.now().microsecondsSinceEpoch}';
+      final encoded = base64Encode(bytes);
+      final total = (encoded.length / _chunkChars).ceil();
+      for (var i = 0; i < total; i++) {
+        final start = i * _chunkChars;
+        final end = (start + _chunkChars < encoded.length) ? start + _chunkChars : encoded.length;
+        final packet = jsonEncode({'id': id, 'name': name, 'mime': mime,
+          'index': i, 'total': total, 'data': encoded.substring(start, end)});
+        _channel!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
+        await Future<void>.delayed(const Duration(milliseconds: 8));
+      }
+      if (!mounted) return;
+      setState(() => _messages.add(_ChatMessage.media(name, mime, Uint8List.fromList(bytes), true)));
+      _scrollToBottom();
+    } catch (e) {
+      _showError('Could not send media: $e');
+    }
+  }
+
+  void _handleMediaPacket(String packetText) {
+    try {
+      final packet = jsonDecode(packetText) as Map<String, dynamic>;
+      final id = packet['id'] as String;
+      final total = packet['total'] as int;
+      final index = packet['index'] as int;
+      if (total < 1 || total > 1000 || index < 0 || index >= total) return;
+      final incoming = _incomingMedia.putIfAbsent(id, () => _IncomingMedia(
+        packet['name'] as String, packet['mime'] as String, total));
+      incoming.parts[index] = packet['data'] as String;
+      if (incoming.parts.length != incoming.total) return;
+      final encoded = List.generate(incoming.total, (i) => incoming.parts[i] ?? '').join();
+      final bytes = Uint8List.fromList(base64Decode(encoded));
+      _incomingMedia.remove(id);
+      if (!mounted) return;
+      setState(() => _messages.add(_ChatMessage.media(incoming.name, incoming.mime, bytes, false)));
+      _scrollToBottom();
+    } catch (e) {
+      debugPrint('Invalid media packet: $e');
     }
   }
 
@@ -661,7 +736,9 @@ class _ChatPageState extends State<ChatPage> {
                           : const Color(0xff182533),
                       borderRadius: BorderRadius.circular(18),
                     ),
-                    child: Text(item.text),
+                    child: item.bytes == null
+                        ? Text(item.text)
+                        : _MediaBubble(message: item),
                   ),
                 );
               },
@@ -671,6 +748,11 @@ class _ChatPageState extends State<ChatPage> {
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                 child: Row(
                   children: [
+                    IconButton(
+                      tooltip: 'Send photo, video or GIF',
+                      onPressed: _pickAndSendMedia,
+                      icon: const Icon(Icons.attach_file),
+                    ),
                     Expanded(
                       child: TextField(
                         controller: _message,
@@ -705,8 +787,70 @@ class _ChatPageState extends State<ChatPage> {
 class _ChatMessage {
   final String text;
   final bool mine;
+  final Uint8List? bytes;
+  final String? mime;
+  _ChatMessage(this.text, this.mine) : bytes = null, mime = null;
+  _ChatMessage.media(this.text, this.mime, this.bytes, this.mine);
+}
 
-  _ChatMessage(this.text, this.mine);
+class _IncomingMedia {
+  final String name;
+  final String mime;
+  final int total;
+  final Map<int, String> parts = {};
+  _IncomingMedia(this.name, this.mime, this.total);
+}
+
+class _MediaBubble extends StatefulWidget {
+  final _ChatMessage message;
+  const _MediaBubble({required this.message});
+  @override
+  State<_MediaBubble> createState() => _MediaBubbleState();
+}
+
+class _MediaBubbleState extends State<_MediaBubble> {
+  VideoPlayerController? _video;
+  bool _videoFailed = false;
+
+  @override
+  void initState() { super.initState(); _prepareVideo(); }
+
+  Future<void> _prepareVideo() async {
+    final mime = widget.message.mime ?? '';
+    if (!mime.startsWith('video/')) return;
+    try {
+      final dir = await Directory.systemTemp.createTemp('nexus_media_');
+      final ext = mime == 'video/quicktime' ? 'mov' : 'mp4';
+      final file = File('${dir.path}/clip.$ext');
+      await file.writeAsBytes(widget.message.bytes!, flush: true);
+      final controller = VideoPlayerController.file(file);
+      await controller.initialize();
+      if (!mounted) { await controller.dispose(); return; }
+      setState(() => _video = controller);
+    } catch (_) { if (mounted) setState(() => _videoFailed = true); }
+  }
+
+  @override
+  void dispose() { _video?.dispose(); super.dispose(); }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = widget.message.bytes!;
+    final mime = widget.message.mime ?? '';
+    if (mime.startsWith('video/')) {
+      if (_videoFailed) return const Text('Video received (preview unavailable)');
+      if (_video == null || !_video!.value.isInitialized) return const SizedBox(width: 220, height: 120, child: Center(child: CircularProgressIndicator()));
+      return SizedBox(width: 240, child: Column(children: [
+        AspectRatio(aspectRatio: _video!.value.aspectRatio, child: VideoPlayer(_video!)),
+        IconButton(onPressed: () { setState(() { _video!.value.isPlaying ? _video!.pause() : _video!.play(); }); }, icon: Icon(_video!.value.isPlaying ? Icons.pause : Icons.play_arrow)),
+        Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ]));
+    }
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.memory(bytes, width: 240, fit: BoxFit.contain)),
+      const SizedBox(height: 4), Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+    ]);
+  }
 }
 
 class _QrScannerPage extends StatefulWidget {
