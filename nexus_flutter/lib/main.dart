@@ -809,20 +809,20 @@ class _MediaBubbleState extends State<_MediaBubble> {
       return SizedBox(width: 240, child: Column(children: [
         AspectRatio(aspectRatio: _video!.value.aspectRatio, child: VideoPlayer(_video!)),
         IconButton(onPressed: () { setState(() { _video!.value.isPlaying ? _video!.pause() : _video!.play(); }); }, icon: Icon(_video!.value.isPlaying ? Icons.pause : Icons.play_arrow)),
-        Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: onDownload, icon: const Icon(Icons.download))]),
+        Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download))]),
       ]));
     }
     if (mime.startsWith('image/')) {
       return Column(mainAxisSize: MainAxisSize.min, children: [
         ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.memory(bytes, width: 240, fit: BoxFit.contain)),
-        const SizedBox(height: 4), Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: onDownload, icon: const Icon(Icons.download))]),
+        const SizedBox(height: 4), Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download))]),
       ]);
     }
     return SizedBox(width: 240, child: Row(children: [
       Icon(mime.startsWith('audio/') ? Icons.audio_file : Icons.insert_drive_file),
       const SizedBox(width: 8), Expanded(child: Text(widget.message.text, maxLines: 2, overflow: TextOverflow.ellipsis)),
       Text('${(bytes.length / 1024).toStringAsFixed(0)} KB', style: const TextStyle(fontSize: 11)),
-      IconButton(tooltip: 'Download', onPressed: onDownload, icon: const Icon(Icons.download)),
+      IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download)),
     ]));
   }
 }
