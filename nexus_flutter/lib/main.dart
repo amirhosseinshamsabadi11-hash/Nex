@@ -1,15 +1,13 @@
 import 'dart:convert';
 import 'dart:io' show gzip, File, Directory;
 import 'dart:typed_data';
-import 'package:image_picker/image_picker.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:video_player/video_player.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:qr_flutter/qr_flutter.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
 
 void main() => runApp(const NexusApp());
 
@@ -59,8 +57,6 @@ class _ChatPageState extends State<ChatPage> {
 
   final List<_ChatMessage> _messages = [];
   final Map<String, _IncomingMedia> _incomingMedia = {};
-  final ImagePicker _picker = ImagePicker();
-  static const int _maxMediaBytes = 6 * 1024 * 1024;
   static const int _chunkChars = 12000;
 
   String _status = 'Not connected';
@@ -294,79 +290,6 @@ class _ChatPageState extends State<ChatPage> {
     return jsonDecode(decoded) as Map<String, dynamic>;
   }
 
-  Future<void> _showQr() async {
-    final value = _link.text.trim();
-
-    if (value.isEmpty) {
-      _showError('Create or load an invite/answer first.');
-      return;
-    }
-
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Nexus connection QR'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                color: Colors.white,
-                padding: const EdgeInsets.all(12),
-                child: QrImageView(
-                  data: value,
-                  version: QrVersions.auto,
-                  size: 280,
-                  errorCorrectionLevel: QrErrorCorrectLevel.L,
-                  backgroundColor: Colors.white,
-                  eyeStyle: const QrEyeStyle(
-                    eyeShape: QrEyeShape.square,
-                    color: Colors.black,
-                  ),
-                  dataModuleStyle: const QrDataModuleStyle(
-                    dataModuleShape: QrDataModuleShape.square,
-                    color: Colors.black,
-                  ),
-                  errorStateBuilder: (context, error) => SizedBox(
-                    width: 280, height: 280,
-                    child: Center(child: Text(
-                      'QR could not be generated. The connection code may be too long.\n\n$error\n\nLength: ${value.length}',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.black),
-                    )),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'Increase screen brightness and keep the code fully visible. '
-                'If scanning fails, use Copy or Share.',
-                textAlign: TextAlign.center,
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _scanQr() async {
-    final scanned = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const _QrScannerPage()),
-    );
-
-    if (scanned != null && scanned.trim().isNotEmpty) {
-      setState(() => _link.text = scanned.trim());
-      _setStatus('QR scanned. Choose Accept Invite or Apply Answer.');
-    }
-  }
-
   Future<void> _waitForIce() async {
     // Wait up to 20 seconds for ICE gathering to complete.
     for (var i = 0; i < 80; i++) {
@@ -423,26 +346,22 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _pickAndSendMedia() async {
     if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) {
-      _showError('Connect to the other device before sending media.');
+      _showError('Connect to the other device before sending files.');
       return;
     }
     try {
-      final picked = await _picker.pickMedia();
-      if (picked == null) return;
-      final file = File(picked.path);
-      final bytes = await file.readAsBytes();
-      if (bytes.length > _maxMediaBytes) {
-        _showError('File is larger than 6 MB. Choose a smaller file.');
+      final result = await FilePicker.platform.pickFiles(withData: true);
+      if (result == null || result.files.isEmpty) return;
+      final picked = result.files.single;
+      final bytes = picked.bytes;
+      if (bytes == null) {
+        _showError('Could not read this file. Try selecting it again.');
         return;
       }
       final name = picked.name;
-      final lower = name.toLowerCase();
-      final mime = lower.endsWith('.gif') ? 'image/gif'
-          : (lower.endsWith('.png') ? 'image/png'
-          : (lower.endsWith('.webp') ? 'image/webp'
-          : (lower.endsWith('.mp4') || lower.endsWith('.m4v') ? 'video/mp4'
-          : (lower.endsWith('.mov') ? 'video/quicktime' : 'image/jpeg'))));
-      final id = '${DateTime.now().microsecondsSinceEpoch}';
+      final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
+      final mime = _mimeForExtension(ext);
+      final id = DateTime.now().microsecondsSinceEpoch.toString();
       final encoded = base64Encode(bytes);
       final total = (encoded.length / _chunkChars).ceil();
       for (var i = 0; i < total; i++) {
@@ -457,8 +376,22 @@ class _ChatPageState extends State<ChatPage> {
       setState(() => _messages.add(_ChatMessage.media(name, mime, Uint8List.fromList(bytes), true)));
       _scrollToBottom();
     } catch (e) {
-      _showError('Could not send media: $e');
+      _showError('Could not send file: $e');
     }
+  }
+
+  String _mimeForExtension(String ext) {
+    const known = <String, String>{
+      'jpg':'image/jpeg','jpeg':'image/jpeg','png':'image/png','gif':'image/gif','webp':'image/webp',
+      'bmp':'image/bmp','heic':'image/heic','mp4':'video/mp4','m4v':'video/mp4','mov':'video/quicktime',
+      'webm':'video/webm','mp3':'audio/mpeg','m4a':'audio/mp4','wav':'audio/wav','ogg':'audio/ogg',
+      'opus':'audio/opus','aac':'audio/aac','flac':'audio/flac','pdf':'application/pdf','txt':'text/plain',
+      'json':'application/json','zip':'application/zip','doc':'application/msword',
+      'docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'xls':'application/vnd.ms-excel','xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'ppt':'application/vnd.ms-powerpoint','pptx':'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    };
+    return known[ext] ?? 'application/octet-stream';
   }
 
   void _handleMediaPacket(String packetText) {
@@ -467,7 +400,7 @@ class _ChatPageState extends State<ChatPage> {
       final id = packet['id'] as String;
       final total = packet['total'] as int;
       final index = packet['index'] as int;
-      if (total < 1 || total > 1000 || index < 0 || index >= total) return;
+      if (total < 1 || index < 0 || index >= total) return;
       final incoming = _incomingMedia.putIfAbsent(id, () => _IncomingMedia(
         packet['name'] as String, packet['mime'] as String, total));
       incoming.parts[index] = packet['data'] as String;
@@ -679,16 +612,6 @@ class _ChatPageState extends State<ChatPage> {
                         label: const Text('Apply Answer'),
                       ),
                       OutlinedButton.icon(
-                        onPressed: _showQr,
-                        icon: const Icon(Icons.qr_code),
-                        label: const Text('Show QR'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _scanQr,
-                        icon: const Icon(Icons.qr_code_scanner),
-                        label: const Text('Scan QR'),
-                      ),
-                      OutlinedButton.icon(
                         onPressed: _copyLink,
                         icon: const Icon(Icons.copy),
                         label: const Text('Copy'),
@@ -749,7 +672,7 @@ class _ChatPageState extends State<ChatPage> {
                 child: Row(
                   children: [
                     IconButton(
-                      tooltip: 'Send photo, video or GIF',
+                      tooltip: 'Send any file',
                       onPressed: _pickAndSendMedia,
                       icon: const Icon(Icons.attach_file),
                     ),
@@ -846,86 +769,17 @@ class _MediaBubbleState extends State<_MediaBubble> {
         Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis),
       ]));
     }
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.memory(bytes, width: 240, fit: BoxFit.contain)),
-      const SizedBox(height: 4), Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis),
-    ]);
+    if (mime.startsWith('image/')) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.memory(bytes, width: 240, fit: BoxFit.contain)),
+        const SizedBox(height: 4), Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis),
+      ]);
+    }
+    return SizedBox(width: 240, child: Row(children: [
+      Icon(mime.startsWith('audio/') ? Icons.audio_file : Icons.insert_drive_file),
+      const SizedBox(width: 8), Expanded(child: Text(widget.message.text, maxLines: 2, overflow: TextOverflow.ellipsis)),
+      Text('${(bytes.length / 1024).toStringAsFixed(0)} KB', style: const TextStyle(fontSize: 11)),
+    ]));
   }
 }
 
-class _QrScannerPage extends StatefulWidget {
-  const _QrScannerPage();
-
-  @override
-  State<_QrScannerPage> createState() => _QrScannerPageState();
-}
-
-class _QrScannerPageState extends State<_QrScannerPage> {
-  bool _handled = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Scan Nexus QR')),
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          MobileScanner(
-            fit: BoxFit.cover,
-            onDetect: (capture) {
-              if (_handled) return;
-
-              for (final barcode in capture.barcodes) {
-                final value = barcode.rawValue?.trim();
-
-                if (value != null && value.startsWith('nexus://')) {
-                  _handled = true;
-                  Navigator.of(context).pop(value);
-                  return;
-                }
-              }
-            },
-            errorBuilder: (context, error, child) => Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(
-                  'Camera unavailable. Check camera permission in Android settings.\n\n$error',
-                  textAlign: TextAlign.center,
-                ),
-              ),
-            ),
-          ),
-          IgnorePointer(
-            child: Center(
-              child: Container(
-                width: 260,
-                height: 260,
-                decoration: BoxDecoration(
-                  border: Border.all(
-                    color: Colors.lightBlueAccent,
-                    width: 3,
-                  ),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-              ),
-            ),
-          ),
-          const Positioned(
-            left: 24,
-            right: 24,
-            bottom: 36,
-            child: Text(
-              'Align the entire Nexus QR code inside the frame',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: Colors.white,
-                backgroundColor: Colors.black54,
-                fontSize: 16,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
