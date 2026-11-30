@@ -1,9 +1,12 @@
 import 'dart:convert';
+import 'dart:io' show gzip;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
 void main() => runApp(const NexusApp());
 
@@ -252,28 +255,63 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  // v2 compresses SDP before Base64URL encoding. It remains compatible
+  // with older nexus://connect/ links created by the previous app version.
   String _pack(Map<String, dynamic> data) {
-    final encoded = base64Url
-        .encode(utf8.encode(jsonEncode(data)))
-        .replaceAll('=', '');
-
-    return 'nexus://connect/$encoded';
+    final raw = utf8.encode(jsonEncode(data));
+    final compressed = gzip.encode(raw);
+    final encoded = base64Url.encode(compressed).replaceAll('=', '');
+    return 'nexus://v2/$encoded';
   }
 
   Map<String, dynamic> _unpack(String input) {
-    var value = input;
-
-    if (value.startsWith('nexus://connect/')) {
+    var value = input.trim().replaceAll(RegExp(r'\s+'), '');
+    final isV2 = value.startsWith('nexus://v2/');
+    if (isV2) {
+      value = value.substring('nexus://v2/'.length);
+    } else if (value.startsWith('nexus://connect/')) {
       value = value.substring('nexus://connect/'.length);
     }
 
-    value = value.replaceAll(RegExp(r'\s+'), '');
-
-    final decoded = utf8.decode(
-      base64Url.decode(base64Url.normalize(value)),
-    );
-
+    final bytes = base64Url.decode(base64Url.normalize(value));
+    final decoded = utf8.decode(isV2 ? gzip.decode(bytes) : bytes);
     return jsonDecode(decoded) as Map<String, dynamic>;
+  }
+
+  Future<void> _showQr() async {
+    final value = _link.text.trim();
+    if (value.isEmpty) {
+      _showError('Create or load an invite/answer first.');
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Nexus QR'),
+        content: SizedBox(
+          width: 300,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              QrImageView(data: value, version: QrVersions.auto, size: 280),
+              const SizedBox(height: 8),
+              const Text('Scan this code with the other device.'),
+            ],
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+      ),
+    );
+  }
+
+  Future<void> _scanQr() async {
+    final scanned = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const _QrScannerPage()),
+    );
+    if (scanned != null && scanned.trim().isNotEmpty) {
+      setState(() => _link.text = scanned.trim());
+      _setStatus('QR scanned. Choose Accept Invite or Apply Answer.');
+    }
   }
 
   Future<void> _waitForIce() async {
@@ -482,6 +520,16 @@ class _ChatPageState extends State<ChatPage> {
                       label: const Text('Apply Answer'),
                     ),
                     OutlinedButton.icon(
+                      onPressed: _showQr,
+                      icon: const Icon(Icons.qr_code),
+                      label: const Text('Show QR'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _scanQr,
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Scan QR'),
+                    ),
+                    OutlinedButton.icon(
                       onPressed: _copyLink,
                       icon: const Icon(Icons.copy),
                       label: const Text('Copy'),
@@ -574,4 +622,36 @@ class _ChatMessage {
   final bool mine;
 
   _ChatMessage(this.text, this.mine);
+}
+
+
+class _QrScannerPage extends StatefulWidget {
+  const _QrScannerPage();
+
+  @override
+  State<_QrScannerPage> createState() => _QrScannerPageState();
+}
+
+class _QrScannerPageState extends State<_QrScannerPage> {
+  bool _handled = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Scan Nexus QR')),
+      body: MobileScanner(
+        onDetect: (capture) {
+          if (_handled) return;
+          for (final barcode in capture.barcodes) {
+            final value = barcode.rawValue;
+            if (value != null && value.startsWith('nexus://')) {
+              _handled = true;
+              Navigator.of(context).pop(value);
+              return;
+            }
+          }
+        },
+      ),
+    );
+  }
 }
