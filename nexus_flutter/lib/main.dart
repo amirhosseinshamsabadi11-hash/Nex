@@ -3,6 +3,7 @@ import 'dart:io' show gzip, File, Directory;
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:video_player/video_player.dart';
+import 'package:audioplayers/audioplayers.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -359,24 +360,47 @@ class _ChatPageState extends State<ChatPage> {
         return;
       }
       final name = picked.name;
-      final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
-      final mime = _mimeForExtension(ext);
+      final mime = _mimeForExtension(name.contains('.') ? name.split('.').last.toLowerCase() : '');
       final id = DateTime.now().microsecondsSinceEpoch.toString();
       final encoded = base64Encode(bytes);
       final total = (encoded.length / _chunkChars).ceil();
+      final message = _ChatMessage.transfer(name, mime, true, totalBytes: bytes.length);
+      if (mounted) setState(() => _messages.add(message));
+      _scrollToBottom();
       for (var i = 0; i < total; i++) {
         final start = i * _chunkChars;
         final end = (start + _chunkChars < encoded.length) ? start + _chunkChars : encoded.length;
         final packet = jsonEncode({'id': id, 'name': name, 'mime': mime,
-          'index': i, 'total': total, 'data': encoded.substring(start, end)});
+          'index': i, 'total': total, 'size': bytes.length, 'data': encoded.substring(start, end)});
         _channel!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
+        message.progress = (i + 1) / total;
+        message.remainingBytes = ((total - i - 1) / total * bytes.length).ceil();
+        if (mounted) setState(() {});
         await Future<void>.delayed(const Duration(milliseconds: 8));
       }
-      if (!mounted) return;
-      setState(() => _messages.add(_ChatMessage.media(name, mime, Uint8List.fromList(bytes), true)));
-      _scrollToBottom();
+      message.bytes = Uint8List.fromList(bytes);
+      message.progress = 1;
+      message.remainingBytes = 0;
+      message.complete = true;
+      if (mounted) setState(() {});
     } catch (e) {
       _showError('Could not send file: $e');
+    }
+  }
+
+  Future<void> _downloadMessage(_ChatMessage message) async {
+    final bytes = message.bytes;
+    if (bytes == null) {
+      _showError('The file has not finished downloading yet.');
+      return;
+    }
+    try {
+      final saved = await FilePicker.platform.saveFile(fileName: message.text, bytes: bytes);
+      if (saved != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('File saved')));
+      }
+    } catch (e) {
+      _showError('Could not save file: $e');
     }
   }
 
@@ -401,15 +425,26 @@ class _ChatPageState extends State<ChatPage> {
       final total = packet['total'] as int;
       final index = packet['index'] as int;
       if (total < 1 || index < 0 || index >= total) return;
-      final incoming = _incomingMedia.putIfAbsent(id, () => _IncomingMedia(
-        packet['name'] as String, packet['mime'] as String, total));
+      final incoming = _incomingMedia.putIfAbsent(id, () {
+        final message = _ChatMessage.transfer(packet['name'] as String, packet['mime'] as String, false,
+          totalBytes: (packet['size'] as int?) ?? 0);
+        if (mounted) setState(() => _messages.add(message));
+        return _IncomingMedia(message, total);
+      });
       incoming.parts[index] = packet['data'] as String;
+      incoming.message.progress = incoming.parts.length / incoming.total;
+      final totalBytes = incoming.message.totalBytes;
+      incoming.message.remainingBytes = ((1 - incoming.message.progress) * totalBytes).ceil();
+      if (mounted) setState(() {});
       if (incoming.parts.length != incoming.total) return;
       final encoded = List.generate(incoming.total, (i) => incoming.parts[i] ?? '').join();
       final bytes = Uint8List.fromList(base64Decode(encoded));
       _incomingMedia.remove(id);
-      if (!mounted) return;
-      setState(() => _messages.add(_ChatMessage.media(incoming.name, incoming.mime, bytes, false)));
+      incoming.message.bytes = bytes;
+      incoming.message.progress = 1;
+      incoming.message.remainingBytes = 0;
+      incoming.message.complete = true;
+      if (mounted) setState(() {});
       _scrollToBottom();
     } catch (e) {
       debugPrint('Invalid media packet: $e');
@@ -661,7 +696,7 @@ class _ChatPageState extends State<ChatPage> {
                     ),
                     child: item.bytes == null
                         ? Text(item.text)
-                        : _MediaBubble(message: item),
+                        : _MediaBubble(message: item, onDownload: () => _downloadMessage(item)),
                   ),
                 );
               },
@@ -710,18 +745,25 @@ class _ChatPageState extends State<ChatPage> {
 class _ChatMessage {
   final String text;
   final bool mine;
-  final Uint8List? bytes;
+  Uint8List? bytes;
   final String? mime;
-  _ChatMessage(this.text, this.mine) : bytes = null, mime = null;
-  _ChatMessage.media(this.text, this.mime, this.bytes, this.mine);
+  double progress;
+  int remainingBytes;
+  final int totalBytes;
+  bool complete;
+
+  _ChatMessage(this.text, this.mine)
+      : bytes = null, mime = null, progress = 1, remainingBytes = 0, totalBytes = 0, complete = true;
+
+  _ChatMessage.transfer(this.text, this.mime, this.mine, {required this.totalBytes})
+      : bytes = null, progress = 0, remainingBytes = totalBytes, complete = false;
 }
 
 class _IncomingMedia {
-  final String name;
-  final String mime;
+  final _ChatMessage message;
   final int total;
   final Map<int, String> parts = {};
-  _IncomingMedia(this.name, this.mime, this.total);
+  _IncomingMedia(this.message, this.total);
 }
 
 class _MediaBubble extends StatefulWidget {
