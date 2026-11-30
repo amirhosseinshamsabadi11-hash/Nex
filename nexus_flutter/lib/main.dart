@@ -741,7 +741,7 @@ class _QrScannerPageState extends State<_QrScannerPage> {
                 }
               }
             },
-            errorBuilder: (context, error) => Center(
+            errorBuilder: (context, error, child) => Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Text(
