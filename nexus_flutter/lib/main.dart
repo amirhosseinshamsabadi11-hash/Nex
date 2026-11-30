@@ -99,6 +99,16 @@ class _ChatPageState extends State<ChatPage> {
         _messages.add(_ChatMessage(data.text, false));
       });
 
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('New message: ${data.text}'),
+            duration: const Duration(seconds: 3),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+
       _scrollToBottom();
     };
   }
@@ -267,6 +277,7 @@ class _ChatPageState extends State<ChatPage> {
   Map<String, dynamic> _unpack(String input) {
     var value = input.trim().replaceAll(RegExp(r'\s+'), '');
     final isV2 = value.startsWith('nexus://v2/');
+
     if (isV2) {
       value = value.substring('nexus://v2/'.length);
     } else if (value.startsWith('nexus://connect/')) {
@@ -280,26 +291,54 @@ class _ChatPageState extends State<ChatPage> {
 
   Future<void> _showQr() async {
     final value = _link.text.trim();
+
     if (value.isEmpty) {
       _showError('Create or load an invite/answer first.');
       return;
     }
+
     await showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Nexus QR'),
-        content: SizedBox(
-          width: 300,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Nexus connection QR'),
+        content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              QrImageView(data: value, version: QrVersions.auto, size: 280),
-              const SizedBox(height: 8),
-              const Text('Scan this code with the other device.'),
+              Container(
+                color: Colors.white,
+                padding: const EdgeInsets.all(12),
+                child: QrImageView(
+                  data: value,
+                  version: QrVersions.auto,
+                  size: 280,
+                  errorCorrectionLevel: QrErrorCorrectLevel.L,
+                  backgroundColor: Colors.white,
+                  eyeStyle: const QrEyeStyle(
+                    eyeShape: QrEyeShape.square,
+                    color: Colors.black,
+                  ),
+                  dataModuleStyle: const QrDataModuleStyle(
+                    dataModuleShape: QrDataModuleShape.square,
+                    color: Colors.black,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Increase screen brightness and keep the code fully visible. '
+                'If scanning fails, use Copy or Share.',
+                textAlign: TextAlign.center,
+              ),
             ],
           ),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close'))],
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
       ),
     );
   }
@@ -308,6 +347,7 @@ class _ChatPageState extends State<ChatPage> {
     final scanned = await Navigator.of(context).push<String>(
       MaterialPageRoute(builder: (_) => const _QrScannerPage()),
     );
+
     if (scanned != null && scanned.trim().isNotEmpty) {
       setState(() => _link.text = scanned.trim());
       _setStatus('QR scanned. Choose Accept Invite or Apply Answer.');
@@ -425,6 +465,40 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  Future<void> _endConversation() async {
+    final shouldEnd = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('End conversation?'),
+        content: const Text('This will close the current peer connection.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('End conversation'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldEnd != true) return;
+
+    await _disposePeer();
+    if (!mounted) return;
+
+    setState(() {
+      _status = 'Conversation ended';
+      _lastInvite = null;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Conversation ended')),
+    );
+  }
+
   Future<void> _disposePeer() async {
     try {
       await _channel?.close();
@@ -467,91 +541,102 @@ class _ChatPageState extends State<ChatPage> {
         backgroundColor: const Color(0xff17212b),
         actions: [
           IconButton(
+            tooltip: 'End conversation',
+            onPressed: _pc == null ? null : _endConversation,
+            icon: const Icon(Icons.call_end),
+          ),
+          IconButton(
             tooltip: 'Create invite',
             onPressed: _busy ? null : _createInvite,
             icon: const Icon(Icons.link),
           ),
         ],
       ),
-      body: Column(
-        children: [
-          Container(
-            width: double.infinity,
-            margin: const EdgeInsets.all(12),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xff17212b),
-              borderRadius: BorderRadius.circular(18),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  _status,
-                  style: const TextStyle(color: Color(0xff8fc9ed)),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _link,
-                  minLines: 2,
-                  maxLines: 4,
-                  decoration: const InputDecoration(
-                    hintText: 'Paste invite or answer link here',
+      resizeToAvoidBottomInset: true,
+      body: SingleChildScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.all(12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xff17212b),
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _status,
+                    style: const TextStyle(color: Color(0xff8fc9ed)),
                   ),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: _busy ? null : _createInvite,
-                      icon: const Icon(Icons.add_link),
-                      label: const Text('Create Invite'),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _link,
+                    minLines: 2,
+                    maxLines: 4,
+                    decoration: const InputDecoration(
+                      hintText: 'Paste invite or answer link here',
                     ),
-                    OutlinedButton.icon(
-                      onPressed: _busy ? null : _acceptInvite,
-                      icon: const Icon(Icons.login),
-                      label: const Text('Accept Invite'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _applyAnswer,
-                      icon: const Icon(Icons.check_circle_outline),
-                      label: const Text('Apply Answer'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _showQr,
-                      icon: const Icon(Icons.qr_code),
-                      label: const Text('Show QR'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _scanQr,
-                      icon: const Icon(Icons.qr_code_scanner),
-                      label: const Text('Scan QR'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _copyLink,
-                      icon: const Icon(Icons.copy),
-                      label: const Text('Copy'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _shareInvite,
-                      icon: const Icon(Icons.share),
-                      label: const Text('Share'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Flow: A creates invite → B accepts and shares answer → A applies answer.',
-                  style: TextStyle(fontSize: 12, color: Colors.white54),
-                ),
-              ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: _busy ? null : _createInvite,
+                        icon: const Icon(Icons.add_link),
+                        label: const Text('Create Invite'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _busy ? null : _acceptInvite,
+                        icon: const Icon(Icons.login),
+                        label: const Text('Accept Invite'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _applyAnswer,
+                        icon: const Icon(Icons.check_circle_outline),
+                        label: const Text('Apply Answer'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _showQr,
+                        icon: const Icon(Icons.qr_code),
+                        label: const Text('Show QR'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _scanQr,
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: const Text('Scan QR'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _copyLink,
+                        icon: const Icon(Icons.copy),
+                        label: const Text('Copy'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _shareInvite,
+                        icon: const Icon(Icons.share),
+                        label: const Text('Share'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Flow: A creates invite → B accepts and shares answer → A applies answer.',
+                    style: TextStyle(fontSize: 12, color: Colors.white54),
+                  ),
+                ],
+              ),
             ),
-          ),
-          Expanded(
-            child: ListView.builder(
+            ListView.builder(
               controller: _scroll,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               itemCount: _messages.length,
               itemBuilder: (context, index) {
@@ -581,37 +666,37 @@ class _ChatPageState extends State<ChatPage> {
                 );
               },
             ),
-          ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _message,
-                      minLines: 1,
-                      maxLines: 4,
-                      onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                        hintText: 'Message',
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _message,
+                        minLines: 1,
+                        maxLines: 4,
+                        onSubmitted: (_) => _send(),
+                        decoration: const InputDecoration(
+                          hintText: 'Message',
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 12,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filled(
-                    onPressed: _send,
-                    icon: const Icon(Icons.send),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    IconButton.filled(
+                      onPressed: _send,
+                      icon: const Icon(Icons.send),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -623,7 +708,6 @@ class _ChatMessage {
 
   _ChatMessage(this.text, this.mine);
 }
-
 
 class _QrScannerPage extends StatefulWidget {
   const _QrScannerPage();
@@ -639,18 +723,64 @@ class _QrScannerPageState extends State<_QrScannerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Scan Nexus QR')),
-      body: MobileScanner(
-        onDetect: (capture) {
-          if (_handled) return;
-          for (final barcode in capture.barcodes) {
-            final value = barcode.rawValue;
-            if (value != null && value.startsWith('nexus://')) {
-              _handled = true;
-              Navigator.of(context).pop(value);
-              return;
-            }
-          }
-        },
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          MobileScanner(
+            fit: BoxFit.cover,
+            onDetect: (capture) {
+              if (_handled) return;
+
+              for (final barcode in capture.barcodes) {
+                final value = barcode.rawValue?.trim();
+
+                if (value != null && value.startsWith('nexus://')) {
+                  _handled = true;
+                  Navigator.of(context).pop(value);
+                  return;
+                }
+              }
+            },
+            errorBuilder: (context, error) => Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(
+                  'Camera unavailable. Check camera permission in Android settings.\n\n$error',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ),
+          ),
+          IgnorePointer(
+            child: Center(
+              child: Container(
+                width: 260,
+                height: 260,
+                decoration: BoxDecoration(
+                  border: Border.all(
+                    color: Colors.lightBlueAccent,
+                    width: 3,
+                  ),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+              ),
+            ),
+          ),
+          const Positioned(
+            left: 24,
+            right: 24,
+            bottom: 36,
+            child: Text(
+              'Align the entire Nexus QR code inside the frame',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white,
+                backgroundColor: Colors.black54,
+                fontSize: 16,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
