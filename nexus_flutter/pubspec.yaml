@@ -11,8 +11,9 @@ dependencies:
     sdk: flutter
   flutter_webrtc: ^0.12.5
   share_plus: ^10.1.4
-  file_picker: ^10.3.10
+  file_picker: ^8.1.7
   video_player: ^2.9.2
+  audioplayers: ^6.1.0
 
 dev_dependencies:
   flutter_test:
