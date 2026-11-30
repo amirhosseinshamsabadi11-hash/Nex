@@ -11,9 +11,7 @@ dependencies:
     sdk: flutter
   flutter_webrtc: ^0.12.5
   share_plus: ^10.1.4
-  qr_flutter: ^4.1.0
-  mobile_scanner: ^6.0.2
-  image_picker: ^1.1.2
+  file_picker: ^8.1.7
   video_player: ^2.9.2
 
 dev_dependencies:
