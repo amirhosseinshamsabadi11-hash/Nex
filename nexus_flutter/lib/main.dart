@@ -1,829 +1,134 @@
 import 'dart:convert';
-import 'dart:io' show gzip, File, Directory;
+import 'dart:io';
 import 'dart:typed_data';
-import 'package:file_picker/file_picker.dart';
-import 'package:video_player/video_player.dart';
-import 'package:audioplayers/audioplayers.dart';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:video_player/video_player.dart';
 
 void main() => runApp(const NexusApp());
 
 class NexusApp extends StatelessWidget {
   const NexusApp({super.key});
-
   @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Nexus Messenger',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xff2aabee),
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: const Color(0xff0e1621),
-        useMaterial3: true,
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: const Color(0xff17212b),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: BorderSide.none,
-          ),
-        ),
-      ),
-      home: const ChatPage(),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Nexus Messenger', debugShowCheckedModeBanner: false,
+    theme: ThemeData(useMaterial3: true, brightness: Brightness.dark,
+      colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff2aabee), brightness: Brightness.dark),
+      scaffoldBackgroundColor: const Color(0xff0e1621)),
+    home: const BootstrapPage());
 }
 
-class ChatPage extends StatefulWidget {
-  const ChatPage({super.key});
-
-  @override
-  State<ChatPage> createState() => _ChatPageState();
-}
-
-class _ChatPageState extends State<ChatPage> {
-  RTCPeerConnection? _pc;
-  RTCDataChannel? _channel;
-
-  final TextEditingController _message = TextEditingController();
-  final TextEditingController _link = TextEditingController();
-  final ScrollController _scroll = ScrollController();
-
-  final List<_ChatMessage> _messages = [];
-  final Map<String, _IncomingMedia> _incomingMedia = {};
-  static const int _chunkChars = 12000;
-
-  String _status = 'Not connected';
-  String? _lastInvite;
-  bool _busy = false;
-
-  static const Map<String, dynamic> _config = {
-    'iceServers': [
-      {'urls': 'stun:stun.l.google.com:19302'},
-    ],
-  };
-
-  Future<void> _newPeer() async {
-    await _disposePeer();
-
-    _setStatus('Creating peer connection...');
-    _pc = await createPeerConnection(_config);
-
-    _pc!.onConnectionState = (state) {
-      if (mounted) {
-        setState(() => _status = 'Connection: ${state.name}');
-      }
-    };
-
-    _pc!.onDataChannel = (channel) {
-      _attachChannel(channel);
-    };
-  }
-
-  void _attachChannel(RTCDataChannel channel) {
-    _channel = channel;
-
-    channel.onDataChannelState = (state) {
-      if (mounted) {
-        setState(() => _status = 'Data channel: ${state.name}');
-      }
-    };
-
-    channel.onMessage = (data) {
-      if (!mounted) return;
-      final text = data.text;
-      if (text.startsWith('NEXUS_MEDIA:')) {
-        _handleMediaPacket(text.substring('NEXUS_MEDIA:'.length));
-        return;
-      }
-      setState(() => _messages.add(_ChatMessage(text, false)));
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-          content: const Text('New message received'),
-          duration: const Duration(seconds: 2),
-          behavior: SnackBarBehavior.floating,
-        ));
-      _scrollToBottom();
-    };
-  }
-
-  Future<void> _createInvite() async {
-    if (_busy) return;
-
-    setState(() {
-      _busy = true;
-      _status = 'Step 1: Starting...';
+class LocalStore {
+  static Database? _db;
+  static Future<Database> get db async {
+    if (_db != null) return _db!;
+    final path = '${await getDatabasesPath()}/nexus_local.db';
+    _db = await openDatabase(path, version: 1, onCreate: (d, v) async {
+      await d.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+      await d.execute('CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, invite TEXT)');
+      await d.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chatId TEXT NOT NULL, body TEXT NOT NULL, mine INTEGER NOT NULL, created INTEGER NOT NULL)');
+      await d.insert('profile', {'id': 1, 'name': 'Nexus User'});
     });
-
-    try {
-      _setStatus('Step 1: Creating peer connection');
-      await _newPeer();
-
-      _setStatus('Step 2: Creating data channel');
-      final channel = await _pc!.createDataChannel(
-        'nexus-chat',
-        RTCDataChannelInit()..ordered = true,
-      );
-      _attachChannel(channel);
-
-      _setStatus('Step 3: Creating offer');
-      final offer = await _pc!.createOffer();
-
-      _setStatus('Step 4: Setting local description');
-      await _pc!.setLocalDescription(offer);
-
-      _setStatus('Step 5: Waiting for ICE candidates');
-      await _waitForIce();
-
-      _setStatus('Step 6: Reading local description');
-      final local = await _pc!.getLocalDescription();
-
-      if (local == null || local.sdp == null || local.sdp!.isEmpty) {
-        throw Exception('Could not create local offer.');
-      }
-
-      _lastInvite = _pack({
-        'kind': 'offer',
-        'sdp': local.sdp,
-        'type': local.type,
-      });
-
-      _link.text = _lastInvite!;
-
-      _setStatus('Invite ready — copy or share it with your contact');
-    } catch (e, stackTrace) {
-      debugPrint('Create invite failed: $e');
-      debugPrint('$stackTrace');
-      _showError('Could not create invite:\n$e');
-    } finally {
-      if (mounted) {
-        setState(() => _busy = false);
-      }
-    }
+    return _db!;
   }
-
-  Future<void> _acceptInvite() async {
-    final raw = _link.text.trim();
-
-    if (raw.isEmpty) {
-      _showError('Paste an invite link first.');
-      return;
-    }
-
-    setState(() {
-      _busy = true;
-      _status = 'Accepting invite...';
-    });
-
-    try {
-      final payload = _unpack(raw);
-
-      if (payload['kind'] != 'offer') {
-        throw Exception('This is not an invite link.');
-      }
-
-      _setStatus('Creating peer connection');
-      await _newPeer();
-
-      _setStatus('Applying remote invite');
-      await _pc!.setRemoteDescription(
-        RTCSessionDescription(
-          payload['sdp'] as String,
-          payload['type'] as String,
-        ),
-      );
-
-      _setStatus('Creating answer');
-      final answer = await _pc!.createAnswer();
-
-      _setStatus('Setting local answer');
-      await _pc!.setLocalDescription(answer);
-
-      _setStatus('Waiting for ICE candidates');
-      await _waitForIce();
-
-      final local = await _pc!.getLocalDescription();
-
-      if (local == null || local.sdp == null || local.sdp!.isEmpty) {
-        throw Exception('Could not create answer.');
-      }
-
-      final answerLink = _pack({
-        'kind': 'answer',
-        'sdp': local.sdp,
-        'type': local.type,
-      });
-
-      _link.text = answerLink;
-      _setStatus('Answer ready — send it back to the inviter');
-
-      await _shareText(answerLink, 'Nexus answer link');
-    } catch (e, stackTrace) {
-      debugPrint('Accept invite failed: $e');
-      debugPrint('$stackTrace');
-      _showError('Could not accept invite:\n$e');
-    } finally {
-      if (mounted) {
-        setState(() => _busy = false);
-      }
-    }
+  static Future<String> profile() async => (await (await db).query('profile', where: 'id=1')).first['name'] as String;
+  static Future<void> setProfile(String name) async => (await db).update('profile', {'name': name}, where: 'id=1');
+  static Future<List<Map<String,Object?>>> chats() async => (await db).rawQuery('SELECT c.*, (SELECT body FROM messages m WHERE m.chatId=c.id ORDER BY m.created DESC LIMIT 1) lastMessage, (SELECT created FROM messages m WHERE m.chatId=c.id ORDER BY m.created DESC LIMIT 1) lastTime FROM chats c ORDER BY COALESCE(lastTime,c.created) DESC');
+  static Future<void> addChat(String id, String name, {String? invite}) async => (await db).insert('chats', {'id':id,'name':name,'created':DateTime.now().millisecondsSinceEpoch,'invite':invite}, conflictAlgorithm: ConflictAlgorithm.replace);
+  static Future<void> renameChat(String id,String name) async => (await db).update('chats', {'name':name},where:'id=?',whereArgs:[id]);
+  static Future<List<Map<String,Object?>>> messages(String id) async => (await db).query('messages',where:'chatId=?',whereArgs:[id],orderBy:'created');
+  static Future<void> addMessage(String chatId,String body,bool mine) async => (await db).insert('messages', {'chatId':chatId,'body':body,'mine':mine?1:0,'created':DateTime.now().millisecondsSinceEpoch});
+  static Future<Map<String,dynamic>> export() async {
+    final d=await db;
+    return {'format':'nexus-local-backup-v1','profile':await profile(),'chats':await d.query('chats'),'messages':await d.query('messages')};
   }
-
-  Future<void> _applyAnswer() async {
-    final raw = _link.text.trim();
-
-    if (_pc == null) {
-      _showError('Create an invite on this device first.');
-      return;
-    }
-
-    try {
-      final payload = _unpack(raw);
-
-      if (payload['kind'] != 'answer') {
-        throw Exception('This is not an answer link.');
-      }
-
-      await _pc!.setRemoteDescription(
-        RTCSessionDescription(
-          payload['sdp'] as String,
-          payload['type'] as String,
-        ),
-      );
-
-      _setStatus('Answer applied — waiting for connection');
-    } catch (e, stackTrace) {
-      debugPrint('Apply answer failed: $e');
-      debugPrint('$stackTrace');
-      _showError('Could not apply answer:\n$e');
-    }
-  }
-
-  // v2 compresses SDP before Base64URL encoding. It remains compatible
-  // with older nexus://connect/ links created by the previous app version.
-  String _pack(Map<String, dynamic> data) {
-    final raw = utf8.encode(jsonEncode(data));
-    final compressed = gzip.encode(raw);
-    final encoded = base64Url.encode(compressed).replaceAll('=', '');
-    return 'nexus://v2/$encoded';
-  }
-
-  Map<String, dynamic> _unpack(String input) {
-    var value = input.trim().replaceAll(RegExp(r'\s+'), '');
-    final isV2 = value.startsWith('nexus://v2/');
-
-    if (isV2) {
-      value = value.substring('nexus://v2/'.length);
-    } else if (value.startsWith('nexus://connect/')) {
-      value = value.substring('nexus://connect/'.length);
-    }
-
-    final bytes = base64Url.decode(base64Url.normalize(value));
-    final decoded = utf8.decode(isV2 ? gzip.decode(bytes) : bytes);
-    return jsonDecode(decoded) as Map<String, dynamic>;
-  }
-
-  Future<void> _waitForIce() async {
-    // Wait up to 20 seconds for ICE gathering to complete.
-    for (var i = 0; i < 80; i++) {
-      final state = await _pc?.getIceGatheringState();
-
-      if (state == RTCIceGatheringState.RTCIceGatheringStateComplete) {
-        return;
-      }
-
-      await Future.delayed(const Duration(milliseconds: 250));
-    }
-
-    debugPrint('ICE gathering did not complete within 20 seconds.');
-  }
-
-  Future<void> _shareInvite() async {
-    final text = _lastInvite ?? _link.text.trim();
-
-    if (text.isEmpty) {
-      _showError('Create an invite or answer link first.');
-      return;
-    }
-
-    await _shareText(text, 'Nexus invite link');
-  }
-
-  Future<void> _shareText(String text, String subject) async {
-    try {
-      await Share.share(text, subject: subject);
-    } catch (e, stackTrace) {
-      debugPrint('Share failed: $e');
-      debugPrint('$stackTrace');
-      _showError('Could not share the link:\n$e');
-    }
-  }
-
-  Future<void> _copyLink() async {
-    if (_link.text.trim().isEmpty) return;
-
-    try {
-      await Clipboard.setData(
-        ClipboardData(text: _link.text.trim()),
-      );
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Link copied')),
-        );
-      }
-    } catch (e) {
-      _showError('Could not copy the link:\n$e');
-    }
-  }
-
-  Future<void> _pickAndSendMedia() async {
-    if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) {
-      _showError('Connect to the other device before sending files.');
-      return;
-    }
-    try {
-      final result = await FilePicker.platform.pickFiles(withData: true);
-      if (result == null || result.files.isEmpty) return;
-      final picked = result.files.single;
-      final bytes = picked.bytes;
-      if (bytes == null) {
-        _showError('Could not read this file. Try selecting it again.');
-        return;
-      }
-      final name = picked.name;
-      final mime = _mimeForExtension(name.contains('.') ? name.split('.').last.toLowerCase() : '');
-      final id = DateTime.now().microsecondsSinceEpoch.toString();
-      final encoded = base64Encode(bytes);
-      final total = (encoded.length / _chunkChars).ceil();
-      final message = _ChatMessage.transfer(name, mime, true, totalBytes: bytes.length);
-      if (mounted) setState(() => _messages.add(message));
-      _scrollToBottom();
-      for (var i = 0; i < total; i++) {
-        final start = i * _chunkChars;
-        final end = (start + _chunkChars < encoded.length) ? start + _chunkChars : encoded.length;
-        final packet = jsonEncode({'id': id, 'name': name, 'mime': mime,
-          'index': i, 'total': total, 'size': bytes.length, 'data': encoded.substring(start, end)});
-        _channel!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
-        message.progress = (i + 1) / total;
-        message.remainingBytes = ((total - i - 1) / total * bytes.length).ceil();
-        if (mounted) setState(() {});
-        await Future<void>.delayed(const Duration(milliseconds: 8));
-      }
-      message.bytes = Uint8List.fromList(bytes);
-      message.progress = 1;
-      message.remainingBytes = 0;
-      message.complete = true;
-      if (mounted) setState(() {});
-    } catch (e) {
-      _showError('Could not send file: $e');
-    }
-  }
-
-  Future<void> _downloadMessage(_ChatMessage message) async {
-    final bytes = message.bytes;
-    if (bytes == null) {
-      _showError('The file has not finished downloading yet.');
-      return;
-    }
-    try {
-      final saved = await FilePicker.platform.saveFile(fileName: message.text, bytes: bytes);
-      if (saved != null && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('File saved')));
-      }
-    } catch (e) {
-      _showError('Could not save file: $e');
-    }
-  }
-
-  String _mimeForExtension(String ext) {
-    const known = <String, String>{
-      'jpg':'image/jpeg','jpeg':'image/jpeg','png':'image/png','gif':'image/gif','webp':'image/webp',
-      'bmp':'image/bmp','heic':'image/heic','mp4':'video/mp4','m4v':'video/mp4','mov':'video/quicktime',
-      'webm':'video/webm','mp3':'audio/mpeg','m4a':'audio/mp4','wav':'audio/wav','ogg':'audio/ogg',
-      'opus':'audio/opus','aac':'audio/aac','flac':'audio/flac','pdf':'application/pdf','txt':'text/plain',
-      'json':'application/json','zip':'application/zip','doc':'application/msword',
-      'docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'xls':'application/vnd.ms-excel','xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      'ppt':'application/vnd.ms-powerpoint','pptx':'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    };
-    return known[ext] ?? 'application/octet-stream';
-  }
-
-  void _handleMediaPacket(String packetText) {
-    try {
-      final packet = jsonDecode(packetText) as Map<String, dynamic>;
-      final id = packet['id'] as String;
-      final total = packet['total'] as int;
-      final index = packet['index'] as int;
-      if (total < 1 || index < 0 || index >= total) return;
-      final incoming = _incomingMedia.putIfAbsent(id, () {
-        final message = _ChatMessage.transfer(packet['name'] as String, packet['mime'] as String, false,
-          totalBytes: (packet['size'] as int?) ?? 0);
-        if (mounted) setState(() => _messages.add(message));
-        return _IncomingMedia(message, total);
-      });
-      incoming.parts[index] = packet['data'] as String;
-      incoming.message.progress = incoming.parts.length / incoming.total;
-      final totalBytes = incoming.message.totalBytes;
-      incoming.message.remainingBytes = ((1 - incoming.message.progress) * totalBytes).ceil();
-      if (mounted) setState(() {});
-      if (incoming.parts.length != incoming.total) return;
-      final encoded = List.generate(incoming.total, (i) => incoming.parts[i] ?? '').join();
-      final bytes = Uint8List.fromList(base64Decode(encoded));
-      _incomingMedia.remove(id);
-      incoming.message.bytes = bytes;
-      incoming.message.progress = 1;
-      incoming.message.remainingBytes = 0;
-      incoming.message.complete = true;
-      if (mounted) setState(() {});
-      _scrollToBottom();
-    } catch (e) {
-      debugPrint('Invalid media packet: $e');
-    }
-  }
-
-  void _send() {
-    final text = _message.text.trim();
-
-    if (text.isEmpty) return;
-
-    if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) {
-      _showError('The peer connection is not open yet.');
-      return;
-    }
-
-    _channel!.send(RTCDataChannelMessage(text));
-
-    setState(() {
-      _messages.add(_ChatMessage(text, true));
-    });
-
-    _message.clear();
-    _scrollToBottom();
-  }
-
-  void _scrollToBottom() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scroll.hasClients) {
-        _scroll.animateTo(
-          _scroll.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOut,
-        );
-      }
+  static Future<void> restore(Map<String,dynamic> data) async {
+    if(data['format']!='nexus-local-backup-v1') throw Exception('Unsupported backup format');
+    final d=await db;
+    await d.transaction((t) async {
+      await t.delete('messages'); await t.delete('chats');
+      await t.update('profile',{'name':data['profile']??'Nexus User'},where:'id=1');
+      for(final c in (data['chats'] as List)) { await t.insert('chats',Map<String,Object?>.from(c as Map),conflictAlgorithm:ConflictAlgorithm.replace); }
+      for(final m in (data['messages'] as List)) { final row=Map<String,Object?>.from(m as Map)..remove('id'); await t.insert('messages',row); }
     });
   }
-
-  void _setStatus(String status) {
-    if (!mounted) return;
-    setState(() => _status = status);
-  }
-
-  void _showError(String message) {
-    if (!mounted) return;
-
-    showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Nexus'),
-        content: SingleChildScrollView(
-          child: Text(message),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _endConversation() async {
-    final shouldEnd = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('End conversation?'),
-        content: const Text('This will close the current peer connection.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('End conversation'),
-          ),
-        ],
-      ),
-    );
-
-    if (shouldEnd != true) return;
-
-    await _disposePeer();
-    if (!mounted) return;
-
-    setState(() {
-      _status = 'Conversation ended';
-      _lastInvite = null;
-    });
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Conversation ended')),
-    );
-  }
-
-  Future<void> _disposePeer() async {
-    try {
-      await _channel?.close();
-    } catch (_) {}
-
-    try {
-      await _pc?.close();
-    } catch (_) {}
-
-    _channel = null;
-    _pc = null;
-  }
-
-  @override
-  void dispose() {
-    _message.dispose();
-    _link.dispose();
-    _scroll.dispose();
-    _disposePeer();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'NEXUS',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            Text(
-              'Direct P2P prototype',
-              style: TextStyle(fontSize: 12, color: Colors.white60),
-            ),
-          ],
-        ),
-        backgroundColor: const Color(0xff17212b),
-        actions: [
-          IconButton(
-            tooltip: 'End conversation',
-            onPressed: _pc == null ? null : _endConversation,
-            icon: const Icon(Icons.call_end),
-          ),
-          IconButton(
-            tooltip: 'Create invite',
-            onPressed: _busy ? null : _createInvite,
-            icon: const Icon(Icons.link),
-          ),
-        ],
-      ),
-      resizeToAvoidBottomInset: true,
-      body: SingleChildScrollView(
-        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.all(12),
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: const Color(0xff17212b),
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    _status,
-                    style: const TextStyle(color: Color(0xff8fc9ed)),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _link,
-                    minLines: 2,
-                    maxLines: 4,
-                    decoration: const InputDecoration(
-                      hintText: 'Paste invite or answer link here',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _busy ? null : _createInvite,
-                        icon: const Icon(Icons.add_link),
-                        label: const Text('Create Invite'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _busy ? null : _acceptInvite,
-                        icon: const Icon(Icons.login),
-                        label: const Text('Accept Invite'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _applyAnswer,
-                        icon: const Icon(Icons.check_circle_outline),
-                        label: const Text('Apply Answer'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _copyLink,
-                        icon: const Icon(Icons.copy),
-                        label: const Text('Copy'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _shareInvite,
-                        icon: const Icon(Icons.share),
-                        label: const Text('Share'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  const Text(
-                    'Flow: A creates invite → B accepts and shares answer → A applies answer.',
-                    style: TextStyle(fontSize: 12, color: Colors.white54),
-                  ),
-                ],
-              ),
-            ),
-            ListView.builder(
-              controller: _scroll,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              itemCount: _messages.length,
-              itemBuilder: (context, index) {
-                final item = _messages[index];
-
-                return Align(
-                  alignment: item.mine
-                      ? Alignment.centerRight
-                      : Alignment.centerLeft,
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(vertical: 4),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 10,
-                    ),
-                    constraints: BoxConstraints(
-                      maxWidth: MediaQuery.of(context).size.width * .78,
-                    ),
-                    decoration: BoxDecoration(
-                      color: item.mine
-                          ? const Color(0xff2b5278)
-                          : const Color(0xff182533),
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: item.bytes == null
-                        ? Text(item.text)
-                        : _MediaBubble(message: item, onDownload: () => _downloadMessage(item)),
-                  ),
-                );
-              },
-            ),
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-                child: Row(
-                  children: [
-                    IconButton(
-                      tooltip: 'Send any file',
-                      onPressed: _pickAndSendMedia,
-                      icon: const Icon(Icons.attach_file),
-                    ),
-                    Expanded(
-                      child: TextField(
-                        controller: _message,
-                        minLines: 1,
-                        maxLines: 4,
-                        onSubmitted: (_) => _send(),
-                        decoration: const InputDecoration(
-                          hintText: 'Message',
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    IconButton.filled(
-                      onPressed: _send,
-                      icon: const Icon(Icons.send),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
-class _ChatMessage {
-  final String text;
-  final bool mine;
-  Uint8List? bytes;
-  final String? mime;
-  double progress;
-  int remainingBytes;
-  final int totalBytes;
-  bool complete;
-
-  _ChatMessage(this.text, this.mine)
-      : bytes = null, mime = null, progress = 1, remainingBytes = 0, totalBytes = 0, complete = true;
-
-  _ChatMessage.transfer(this.text, this.mime, this.mine, {required this.totalBytes})
-      : bytes = null, progress = 0, remainingBytes = totalBytes, complete = false;
+class BootstrapPage extends StatefulWidget { const BootstrapPage({super.key}); @override State<BootstrapPage> createState()=>_BootstrapPageState(); }
+class _BootstrapPageState extends State<BootstrapPage> {
+  @override Widget build(BuildContext context)=>FutureBuilder<String>(future:LocalStore.profile(),builder:(c,s){if(!s.hasData)return const Scaffold(body:Center(child:CircularProgressIndicator()));return ChatListPage();});
 }
 
-class _IncomingMedia {
-  final _ChatMessage message;
-  final int total;
-  final Map<int, String> parts = {};
-  _IncomingMedia(this.message, this.total);
+class ChatListPage extends StatefulWidget { const ChatListPage({super.key}); @override State<ChatListPage> createState()=>_ChatListPageState(); }
+class _ChatListPageState extends State<ChatListPage> {
+  Future<List<Map<String,Object?>>>? _future;
+  @override void initState(){super.initState();_reload();}
+  void _reload(){_future=LocalStore.chats(); if(mounted)setState((){});}
+  Future<void> _profile() async {final ctrl=TextEditingController(text:await LocalStore.profile()); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('Your profile'),content:TextField(controller:ctrl,decoration:const InputDecoration(labelText:'Display name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,ctrl.text.trim()),child:const Text('Save'))])); if(name!=null&&name.isNotEmpty){await LocalStore.setProfile(name);_reload();}}
+  Future<void> _newChat() async {final nameCtrl=TextEditingController(); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('New conversation'),content:TextField(controller:nameCtrl,autofocus:true,decoration:const InputDecoration(labelText:'Contact name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,nameCtrl.text.trim()),child:const Text('Create'))])); if(name==null||name.isEmpty)return; final id=DateTime.now().microsecondsSinceEpoch.toString(); await LocalStore.addChat(id,name); _reload(); if(!mounted)return; await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:id,chatName:name))); _reload();}
+  Future<void> _backup() async {try{final data=await LocalStore.export();final dir=await getApplicationDocumentsDirectory();final f=File('${dir.path}/nexus-backup-${DateTime.now().millisecondsSinceEpoch}.json');await f.writeAsString(jsonEncode(data));await Share.shareXFiles([XFile(f.path)],text:'Nexus local backup');}catch(e){_snack('Backup failed: $e');}}
+  Future<void> _restore() async {try{final r=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['json'],withData:true);if(r==null)return;final bytes=r.files.single.bytes;if(bytes==null)throw Exception('Could not read backup');final data=jsonDecode(utf8.decode(bytes)) as Map<String,dynamic>;await LocalStore.restore(data);_reload();_snack('Backup restored');}catch(e){_snack('Restore failed: $e');}}
+  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
+  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Nexus'),actions:[IconButton(tooltip:'Profile',onPressed:_profile,icon:const Icon(Icons.person_outline)),PopupMenuButton<String>(onSelected:(v){if(v=='backup')_backup();if(v=='restore')_restore();},itemBuilder:(_)=>const [PopupMenuItem(value:'backup',child:Text('Back up chats')),PopupMenuItem(value:'restore',child:Text('Restore backup'))])]),floatingActionButton:FloatingActionButton(onPressed:_newChat,child:const Icon(Icons.edit)),body:FutureBuilder<List<Map<String,Object?>>>(future:_future,builder:(c,s){if(!s.hasData)return const Center(child:CircularProgressIndicator());final chats=s.data!;if(chats.isEmpty)return const Center(child:Text('No conversations yet\nTap compose to start a chat',textAlign:TextAlign.center));return ListView.separated(itemCount:chats.length,separatorBuilder:(_,__)=>const Divider(height:1,indent:72),itemBuilder:(c,i){final x=chats[i];final name=x['name'] as String;final last=x['lastMessage'] as String? ?? 'Tap to open conversation';return ListTile(leading:CircleAvatar(child:Text(name.isEmpty?'?':name[0].toUpperCase())),title:Text(name),subtitle:Text(last,maxLines:1,overflow:TextOverflow.ellipsis),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:x['id'] as String,chatName:name)));_reload();},onLongPress:()async{final ctrl=TextEditingController(text:name);final n=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('Rename conversation'),content:TextField(controller:ctrl),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,ctrl.text.trim()),child:const Text('Save'))]));if(n!=null&&n.isNotEmpty){await LocalStore.renameChat(x['id'] as String,n);_reload();}});});}));
 }
 
-class _MediaBubble extends StatefulWidget {
-  final _ChatMessage message;
-  final VoidCallback onDownload;
-  const _MediaBubble({required this.message, required this.onDownload});
-  @override
-  State<_MediaBubble> createState() => _MediaBubbleState();
-}
-
-class _MediaBubbleState extends State<_MediaBubble> {
-  VideoPlayerController? _video;
-  bool _videoFailed = false;
-
-  @override
-  void initState() { super.initState(); _prepareVideo(); }
-
-  Future<void> _prepareVideo() async {
-    final mime = widget.message.mime ?? '';
-    if (!mime.startsWith('video/')) return;
-    try {
-      final dir = await Directory.systemTemp.createTemp('nexus_media_');
-      final ext = mime == 'video/quicktime' ? 'mov' : 'mp4';
-      final file = File('${dir.path}/clip.$ext');
-      await file.writeAsBytes(widget.message.bytes!, flush: true);
-      final controller = VideoPlayerController.file(file);
-      await controller.initialize();
-      if (!mounted) { await controller.dispose(); return; }
-      setState(() => _video = controller);
-    } catch (_) { if (mounted) setState(() => _videoFailed = true); }
-  }
-
-  @override
-  void dispose() { _video?.dispose(); super.dispose(); }
-
-  @override
-  Widget build(BuildContext context) {
-    final bytes = widget.message.bytes!;
-    final mime = widget.message.mime ?? '';
-    if (mime.startsWith('video/')) {
-      if (_videoFailed) return const Text('Video received (preview unavailable)');
-      if (_video == null || !_video!.value.isInitialized) return const SizedBox(width: 220, height: 120, child: Center(child: CircularProgressIndicator()));
-      return SizedBox(width: 240, child: Column(children: [
-        AspectRatio(aspectRatio: _video!.value.aspectRatio, child: VideoPlayer(_video!)),
-        IconButton(onPressed: () { setState(() { _video!.value.isPlaying ? _video!.pause() : _video!.play(); }); }, icon: Icon(_video!.value.isPlaying ? Icons.pause : Icons.play_arrow)),
-        Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download))]),
-      ]));
+class ConversationPage extends StatefulWidget {final String chatId,chatName;const ConversationPage({super.key,required this.chatId,required this.chatName});@override State<ConversationPage> createState()=>_ConversationPageState();}
+class _ConversationPageState extends State<ConversationPage>{RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false;static const _config={'iceServers':[{'urls':'stun:stun.l.google.com:19302'}]};
+ @override void initState(){super.initState();_load();}
+ Future<void> _load()async{_messages=await LocalStore.messages(widget.chatId);if(mounted)setState((){});}
+ void _statusSet(String s){if(mounted)setState(()=>_status=s);}
+ Future<void> _peer()async{await _close();_pc=await createPeerConnection(_config);_pc!.onConnectionState=(s)=>_statusSet('Connection: ${s.name}');_pc!.onDataChannel=(d)=>_attach(d);}
+ void _attach(RTCDataChannel d){_dc=d;d.onDataChannelState=(s)=>_statusSet('Channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} await LocalStore.addMessage(widget.chatId,m.text,false);await _load();};}
+ Future<void> _waitIce()async{for(var i=0;i<80;i++){if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;await Future.delayed(const Duration(milliseconds:250));}}
+ String _pack(Map<String,dynamic> m)=>'nexus://v2/${base64Url.encode(gzip.encode(utf8.encode(jsonEncode(m)))).replaceAll('=','')}';
+ Map<String,dynamic> _unpack(String s){var v=s.trim().replaceAll(RegExp(r'\s+'),'');final z=v.startsWith('nexus://v2/');if(z)v=v.substring(11);else if(v.startsWith('nexus://connect/'))v=v.substring(16);final b=base64Url.decode(base64Url.normalize(v));return jsonDecode(utf8.decode(z?gzip.decode(b):b)) as Map<String,dynamic>;}
+ Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: send it back');await Share.share(_link.text);}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied');}catch(e){_snack('Could not apply answer: $e');}}
+ Future<void> _pickFile() async {
+  if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
+  try {
+    final result=await FilePicker.platform.pickFiles(withData:true);
+    if(result==null||result.files.isEmpty)return;
+    final f=result.files.single; final bytes=f.bytes;
+    if(bytes==null)throw Exception('Could not read file bytes');
+    final id=DateTime.now().microsecondsSinceEpoch.toString();
+    final encoded=base64Encode(bytes); final total=(encoded.length/_chunkChars).ceil();
+    final item=_TransferMessage(f.name,bytes.length,true);
+    setState(()=>_transfers.add(item));
+    for(var i=0;i<total;i++){
+      final a=i*_chunkChars; final b=(a+_chunkChars<encoded.length)?a+_chunkChars:encoded.length;
+      final packet=jsonEncode({'id':id,'name':f.name,'size':bytes.length,'index':i,'total':total,'data':encoded.substring(a,b)});
+      _dc!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
+      item.progress=(i+1)/total; if(mounted)setState((){});
+      await Future<void>.delayed(const Duration(milliseconds:8));
     }
-    if (mime.startsWith('image/')) {
-      return Column(mainAxisSize: MainAxisSize.min, children: [
-        ClipRRect(borderRadius: BorderRadius.circular(10), child: Image.memory(bytes, width: 240, fit: BoxFit.contain)),
-        const SizedBox(height: 4), Row(children: [Expanded(child: Text(widget.message.text, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download))]),
-      ]);
-    }
-    return SizedBox(width: 240, child: Row(children: [
-      Icon(mime.startsWith('audio/') ? Icons.audio_file : Icons.insert_drive_file),
-      const SizedBox(width: 8), Expanded(child: Text(widget.message.text, maxLines: 2, overflow: TextOverflow.ellipsis)),
-      Text('${(bytes.length / 1024).toStringAsFixed(0)} KB', style: const TextStyle(fontSize: 11)),
-      IconButton(tooltip: 'Download', onPressed: widget.onDownload, icon: const Icon(Icons.download)),
-    ]));
-  }
-}
+    item.bytes=Uint8List.fromList(bytes); item.complete=true; if(mounted)setState((){});
+    await LocalStore.addMessage(widget.chatId,'[File sent] ${f.name} (${bytes.length} bytes)',true); await _load();
+  }catch(e){_snack('File send failed: $e');}
+ }
+ void _receiveChunk(String raw){
+  try{
+    final p=jsonDecode(raw) as Map<String,dynamic>; final id=p['id'] as String; final total=p['total'] as int; final index=p['index'] as int;
+    if(total<1||index<0||index>=total)return;
+    final t=_incoming.putIfAbsent(id,()=>_IncomingTransfer(p['name'] as String,p['size'] as int,total));
+    t.parts[index]=p['data'] as String; t.progress=t.parts.length/total;
+    if(t.parts.length==total){final bytes=Uint8List.fromList(base64Decode(List.generate(total,(i)=>t.parts[i]??'').join())); final item=_TransferMessage(t.name,t.size,false)..bytes=bytes..complete=true..progress=1; _incoming.remove(id); if(mounted)setState(()=>_transfers.add(item)); LocalStore.addMessage(widget.chatId,'[File received] ${t.name} (${t.size} bytes)',false);}
+    if(mounted)setState((){});
+  }catch(e){debugPrint('Bad file chunk: $e');}
+ }
+ Future<void> _saveTransfer(_TransferMessage m)async{if(m.bytes==null)return;try{final path=await FilePicker.platform.saveFile(fileName:m.name,bytes:m.bytes);if(path!=null)_snack('File saved');}catch(e){_snack('Save failed: $e');}}
+ Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{_dc!.send(RTCDataChannelMessage(t));await LocalStore.addMessage(widget.chatId,t,true);_input.clear();await _load();}catch(e){_snack('Send failed: $e');}}
+ Future<void> _copy()async{await Clipboard.setData(ClipboardData(text:_link.text));_snack('Copied');}
+ void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
+ Future<void> _close()async{try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;}
+ @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_close();super.dispose();}
+ @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[Text(widget.chatName),Text(_status,style:const TextStyle(fontSize:11,color:Colors.white60))]),actions:[IconButton(tooltip:'Create invite',onPressed:_busy?null:_createOffer,icon:const Icon(Icons.link)),IconButton(tooltip:'Close connection',onPressed:_close,icon:const Icon(Icons.call_end))]),body:Column(children:[Material(color:const Color(0xff17212b),child:Padding(padding:const EdgeInsets.all(10),child:Column(children:[TextField(controller:_link,minLines:1,maxLines:3,decoration:const InputDecoration(hintText:'Paste invite or answer link')),Wrap(spacing:8,children:[TextButton.icon(onPressed:_accept,icon:const Icon(Icons.login),label:const Text('Accept invite')),TextButton.icon(onPressed:_apply,icon:const Icon(Icons.check),label:const Text('Apply answer')),TextButton.icon(onPressed:_copy,icon:const Icon(Icons.copy),label:const Text('Copy'))])]))),Expanded(child:ListView(padding:const EdgeInsets.all(12),children:[..._messages.map((m){final mine=(m['mine'] as int)==1;return Align(alignment:mine?Alignment.centerRight:Alignment.centerLeft,child:Container(margin:const EdgeInsets.symmetric(vertical:4),padding:const EdgeInsets.all(12),constraints:BoxConstraints(maxWidth:MediaQuery.of(context).size.width*.78),decoration:BoxDecoration(color:mine?const Color(0xff2b5278):const Color(0xff182533),borderRadius:BorderRadius.circular(16)),child:Text(m['body'] as String)));}),..._transfers.map((m)=>Align(alignment:m.mine?Alignment.centerRight:Alignment.centerLeft,child:Container(margin:const EdgeInsets.symmetric(vertical:4),padding:const EdgeInsets.all(10),decoration:BoxDecoration(color:const Color(0xff182533),borderRadius:BorderRadius.circular(14)),child:Row(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.insert_drive_file),const SizedBox(width:8),SizedBox(width:150,child:Column(crossAxisSize:CrossAxisSize.start,children:[Text(m.name,maxLines:1,overflow:TextOverflow.ellipsis),Text(m.complete?'${(m.size/1024).toStringAsFixed(1)} KB':'${(m.progress*100).toStringAsFixed(0)}%',style:const TextStyle(fontSize:11)),if(!m.complete)LinearProgressIndicator(value:m.progress)])),if(m.complete)IconButton(onPressed:()=>_saveTransfer(m),icon:const Icon(Icons.download))])))])),SafeArea(child:Padding(padding:const EdgeInsets.all(10),child:Row(children:[Expanded(child:TextField(controller:_input,minLines:1,maxLines:4,onSubmitted:(_)=>_send(),decoration:const InputDecoration(hintText:'Message'))),IconButton(onPressed:_pickFile,icon:const Icon(Icons.attach_file)),IconButton.filled(onPressed:_send,icon:const Icon(Icons.send))]))) ]));}
 
+class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _IncomingTransfer(this.name,this.size,this.total); }
+class _TransferMessage { final String name; final int size; final bool mine; Uint8List? bytes; double progress=0; bool complete=false; _TransferMessage(this.name,this.size,this.mine); }
