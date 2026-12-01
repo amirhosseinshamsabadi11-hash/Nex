@@ -9,6 +9,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:video_player/video_player.dart';
+import 'package:audioplayers/audioplayers.dart';
 
 void main() => runApp(const NexusApp());
 
@@ -78,12 +79,14 @@ class _ChatListPageState extends State<ChatListPage> {
 }
 
 class ConversationPage extends StatefulWidget {final String chatId,chatName;const ConversationPage({super.key,required this.chatId,required this.chatName});@override State<ConversationPage> createState()=>_ConversationPageState();}
-class _ConversationPageState extends State<ConversationPage>{RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false;static const _config={'iceServers':[{'urls':'stun:stun.l.google.com:19302'}]};
- @override void initState(){super.initState();_load();}
+class _ConversationPageState extends State<ConversationPage>{
+  static final Map<String, _ChatConnection> _connections = {};
+  RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false;static const _config={'iceServers':[{'urls':'stun:stun.l.google.com:19302'}]};
+ @override void initState(){super.initState(); final saved=_connections[widget.chatId]; if(saved!=null){_pc=saved.pc;_dc=saved.dc;if(_dc!=null)_attach(_dc!);_status='Connection retained';} _load();}
  Future<void> _load()async{_messages=await LocalStore.messages(widget.chatId);if(mounted)setState((){});}
  void _statusSet(String s){if(mounted)setState(()=>_status=s);}
- Future<void> _peer()async{await _close();_pc=await createPeerConnection(_config);_pc!.onConnectionState=(s)=>_statusSet('Connection: ${s.name}');_pc!.onDataChannel=(d)=>_attach(d);}
- void _attach(RTCDataChannel d){_dc=d;d.onDataChannelState=(s)=>_statusSet('Channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} await LocalStore.addMessage(widget.chatId,m.text,false);await _load();};}
+ Future<void> _peer()async{await _close();_pc=await createPeerConnection(_config);_connections[widget.chatId]=_ChatConnection(_pc!,null);_pc!.onConnectionState=(s)=>_statusSet('Connection: ${s.name}');_pc!.onDataChannel=(d)=>_attach(d);}
+ void _attach(RTCDataChannel d){_dc=d; final pc=_pc; if(pc!=null)_connections[widget.chatId]=_ChatConnection(pc,d);d.onDataChannelState=(s)=>_statusSet('Channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} await LocalStore.addMessage(widget.chatId,m.text,false);await _load();};}
  Future<void> _waitIce()async{for(var i=0;i<80;i++){if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;await Future.delayed(const Duration(milliseconds:250));}}
  String _pack(Map<String,dynamic> m)=>'nexus://v2/${base64Url.encode(gzip.encode(utf8.encode(jsonEncode(m)))).replaceAll('=','')}';
  Map<String,dynamic> _unpack(String s){var v=s.trim().replaceAll(RegExp(r'\s+'),'');final z=v.startsWith('nexus://v2/');if(z)v=v.substring(11);else if(v.startsWith('nexus://connect/'))v=v.substring(16);final b=base64Url.decode(base64Url.normalize(v));return jsonDecode(utf8.decode(z?gzip.decode(b):b)) as Map<String,dynamic>;}
@@ -122,12 +125,25 @@ class _ConversationPageState extends State<ConversationPage>{RTCPeerConnection? 
     if(mounted)setState((){});
   }catch(e){debugPrint('Bad file chunk: $e');}
  }
+ String _mediaKind(String name) {
+  final ext=name.split('.').last.toLowerCase();
+  if(['jpg','jpeg','png','gif','webp','bmp'].contains(ext)) return 'image';
+  if(['mp3','m4a','aac','wav','ogg','opus','flac'].contains(ext)) return 'audio';
+  if(['mp4','mov','m4v','webm','mkv','avi'].contains(ext)) return 'video';
+  return 'file';
+ }
+ Future<void> _openTransfer(_TransferMessage m) async {
+  if(m.bytes==null){_snack('Media is not available in memory');return;}
+  final kind=_mediaKind(m.name);
+  if(kind=='file'){await _saveTransfer(m);return;}
+  await showDialog<void>(context:context,builder:(_)=>_MediaPreviewDialog(item:m,kind:kind));
+ }
  Future<void> _saveTransfer(_TransferMessage m)async{if(m.bytes==null)return;try{final path=await FilePicker.platform.saveFile(fileName:m.name,bytes:m.bytes);if(path!=null)_snack('File saved');}catch(e){_snack('Save failed: $e');}}
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{_dc!.send(RTCDataChannelMessage(t));await LocalStore.addMessage(widget.chatId,t,true);_input.clear();await _load();}catch(e){_snack('Send failed: $e');}}
  Future<void> _copy()async{await Clipboard.setData(ClipboardData(text:_link.text));_snack('Copied');}
  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
- Future<void> _close()async{try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;}
- @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_close();super.dispose();}
+ Future<void> _close()async{_connections.remove(widget.chatId);try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;if(mounted)_statusSet('Not connected');}
+ @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();super.dispose();}
  @override
 Widget build(BuildContext context) {
   return Scaffold(
@@ -195,7 +211,7 @@ Widget build(BuildContext context) {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Icon(Icons.insert_drive_file),
+                      Icon(_mediaKind(m.name)=='image'?Icons.image:(_mediaKind(m.name)=='audio'?Icons.audio_file:(_mediaKind(m.name)=='video'?Icons.video_file:Icons.insert_drive_file))),
                       const SizedBox(width: 8),
                       SizedBox(
                         width: 150,
@@ -211,7 +227,7 @@ Widget build(BuildContext context) {
                           ],
                         ),
                       ),
-                      if (m.complete) IconButton(onPressed: () => _saveTransfer(m), icon: const Icon(Icons.download)),
+                      if (m.complete) IconButton(tooltip: _mediaKind(m.name)=='file'?'Save file':'Open media',onPressed:()=>_openTransfer(m),icon:Icon(_mediaKind(m.name)=='file'?Icons.download:Icons.play_circle_outline)),
                     ],
                   ),
                 ),
@@ -241,3 +257,50 @@ Widget build(BuildContext context) {
 
 class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _IncomingTransfer(this.name,this.size,this.total); }
 class _TransferMessage { final String name; final int size; final bool mine; Uint8List? bytes; double progress=0; bool complete=false; _TransferMessage(this.name,this.size,this.mine); }
+
+class _ChatConnection { final RTCPeerConnection pc; final RTCDataChannel? dc; const _ChatConnection(this.pc,this.dc); }
+
+
+class _MediaPreviewDialog extends StatefulWidget {
+  final _TransferMessage item;
+  final String kind;
+  const _MediaPreviewDialog({required this.item,required this.kind});
+  @override State<_MediaPreviewDialog> createState()=>_MediaPreviewDialogState();
+}
+
+class _MediaPreviewDialogState extends State<_MediaPreviewDialog> {
+  final AudioPlayer _audio=AudioPlayer();
+  VideoPlayerController? _video;
+  bool _audioReady=false;
+  bool _playing=false;
+  String? _error;
+  @override void initState(){super.initState();_prepare();}
+  Future<void> _prepare() async {
+    try {
+      final bytes=widget.item.bytes!;
+      if(widget.kind=='audio'){
+        await _audio.setSourceBytes(bytes);
+        if(mounted)setState(()=>_audioReady=true);
+      } else if(widget.kind=='video'){
+        final dir=await getTemporaryDirectory();
+        final file=File('${dir.path}/nexus-preview-${DateTime.now().microsecondsSinceEpoch}-${widget.item.name}');
+        await file.writeAsBytes(bytes,flush:true);
+        final controller=VideoPlayerController.file(file);
+        _video=controller;
+        await controller.initialize();
+        if(mounted)setState((){});
+      }
+    } catch(e){if(mounted)setState(()=>_error='Could not open media: $e');}
+  }
+  @override void dispose(){_audio.dispose();_video?.dispose();super.dispose();}
+  @override Widget build(BuildContext context){
+    final item=widget.item;
+    return Dialog(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[
+      Row(children:[Expanded(child:Text(item.name,maxLines:1,overflow:TextOverflow.ellipsis,style:Theme.of(context).textTheme.titleMedium)),IconButton(onPressed:()=>Navigator.pop(context),icon:const Icon(Icons.close))]),
+      if(_error!=null) Text(_error!),
+      if(widget.kind=='image') ConstrainedBox(constraints:const BoxConstraints(maxWidth:700,maxHeight:600),child:InteractiveViewer(child:Image.memory(item.bytes!,fit:BoxFit.contain))),
+      if(widget.kind=='audio') Column(children:[const Icon(Icons.music_note,size:56),Text('${(item.size/1024).toStringAsFixed(1)} KB'),const SizedBox(height:12),Row(mainAxisAlignment:MainAxisAlignment.center,children:[IconButton(onPressed:!_audioReady?null:()async{if(_playing){await _audio.pause();}else{await _audio.resume();}if(mounted)setState(()=>_playing=!_playing);},icon:Icon(_playing?Icons.pause_circle:Icons.play_circle,size:48)),IconButton(onPressed:!_audioReady?null:()async{await _audio.stop();if(mounted)setState(()=>_playing=false);},icon:const Icon(Icons.stop_circle,size:40))])]),
+      if(widget.kind=='video') _video==null||!_video!.value.isInitialized?const Padding(padding:EdgeInsets.all(24),child:CircularProgressIndicator()):Column(children:[AspectRatio(aspectRatio:_video!.value.aspectRatio,child:VideoPlayer(_video!)),VideoProgressIndicator(_video!,allowScrubbing:true),IconButton(onPressed:()async{final c=_video!;if(c.value.isPlaying){await c.pause();}else{await c.play();}if(mounted)setState((){});},icon:Icon(_video!.value.isPlaying?Icons.pause:Icons.play_arrow))]),
+    ])));
+  }
+}
