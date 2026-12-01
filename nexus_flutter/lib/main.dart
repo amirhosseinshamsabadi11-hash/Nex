@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -29,18 +30,20 @@ class LocalStore {
   static Future<Database> get db async {
     if (_db != null) return _db!;
     final path = '${await getDatabasesPath()}/nexus_local.db';
-    _db = await openDatabase(path, version: 2, onCreate: (d, v) async {
-      await d.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY, name TEXT NOT NULL)');
+    _db = await openDatabase(path, version: 3, onCreate: (d, v) async {
+      await d.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY, name TEXT NOT NULL, avatar TEXT)');
       await d.execute('CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, invite TEXT)');
       await d.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chatId TEXT NOT NULL, body TEXT NOT NULL, mine INTEGER NOT NULL, created INTEGER NOT NULL, replyBody TEXT)');
-      await d.insert('profile', {'id': 1, 'name': 'Nexus User'});
+      await d.insert('profile', {'id': 1, 'name': 'Nexus User', 'avatar': null});
     }, onUpgrade: (d, oldVersion, newVersion) async {
       if (oldVersion < 2) await d.execute('ALTER TABLE messages ADD COLUMN replyBody TEXT');
+      if (oldVersion < 3) await d.execute('ALTER TABLE profile ADD COLUMN avatar TEXT');
     });
     return _db!;
   }
-  static Future<String> profile() async => (await (await db).query('profile', where: 'id=1')).first['name'] as String;
-  static Future<void> setProfile(String name) async => (await db).update('profile', {'name': name}, where: 'id=1');
+  static Future<Map<String,Object?>> profileData() async => (await (await db).query('profile', where: 'id=1')).first;
+  static Future<String> profile() async => (await profileData())['name'] as String;
+  static Future<void> setProfile(String name, String? avatar) async => (await db).update('profile', {'name': name, 'avatar': avatar}, where: 'id=1');
   static Future<List<Map<String,Object?>>> chats() async => (await db).rawQuery('SELECT c.*, (SELECT body FROM messages m WHERE m.chatId=c.id ORDER BY m.created DESC LIMIT 1) lastMessage, (SELECT created FROM messages m WHERE m.chatId=c.id ORDER BY m.created DESC LIMIT 1) lastTime FROM chats c ORDER BY COALESCE(lastTime,c.created) DESC');
   static Future<void> addChat(String id, String name, {String? invite}) async => (await db).insert('chats', {'id':id,'name':name,'created':DateTime.now().millisecondsSinceEpoch,'invite':invite}, conflictAlgorithm: ConflictAlgorithm.replace);
   static Future<void> renameChat(String id,String name) async => (await db).update('chats', {'name':name},where:'id=?',whereArgs:[id]);
@@ -48,14 +51,16 @@ class LocalStore {
   static Future<void> addMessage(String chatId,String body,bool mine,{String? replyBody}) async => (await db).insert('messages', {'chatId':chatId,'body':body,'mine':mine?1:0,'created':DateTime.now().millisecondsSinceEpoch,'replyBody':replyBody});
   static Future<Map<String,dynamic>> export() async {
     final d=await db;
-    return {'format':'nexus-local-backup-v1','profile':await profile(),'chats':await d.query('chats'),'messages':await d.query('messages')};
+    return {'format':'nexus-local-backup-v1','profile':await profileData(),'chats':await d.query('chats'),'messages':await d.query('messages')};
   }
   static Future<void> restore(Map<String,dynamic> data) async {
     if(data['format']!='nexus-local-backup-v1') throw Exception('Unsupported backup format');
     final d=await db;
     await d.transaction((t) async {
       await t.delete('messages'); await t.delete('chats');
-      await t.update('profile',{'name':data['profile']??'Nexus User'},where:'id=1');
+      final p=data['profile'];
+      if(p is Map){await t.update('profile',{'name':p['name']??'Nexus User','avatar':p['avatar']},where:'id=1');}
+      else {await t.update('profile',{'name':p??'Nexus User'},where:'id=1');}
       for(final c in (data['chats'] as List)) { await t.insert('chats',Map<String,Object?>.from(c as Map),conflictAlgorithm:ConflictAlgorithm.replace); }
       for(final m in (data['messages'] as List)) { final row=Map<String,Object?>.from(m as Map)..remove('id'); await t.insert('messages',row); }
     });
@@ -72,7 +77,22 @@ class _ChatListPageState extends State<ChatListPage> {
   Future<List<Map<String,Object?>>>? _future;
   @override void initState(){super.initState();_reload();}
   void _reload(){_future=LocalStore.chats(); if(mounted)setState((){});}
-  Future<void> _profile() async {final ctrl=TextEditingController(text:await LocalStore.profile()); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('Your profile'),content:TextField(controller:ctrl,decoration:const InputDecoration(labelText:'Display name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,ctrl.text.trim()),child:const Text('Save'))])); if(name!=null&&name.isNotEmpty){await LocalStore.setProfile(name);_reload();}}
+  Future<void> _profile() async {
+    final current=await LocalStore.profileData();
+    final ctrl=TextEditingController(text:current['name'] as String? ?? 'Nexus User');
+    String? avatar=current['avatar'] as String?;
+    final result=await showDialog<bool>(context:context,builder:(c)=>StatefulBuilder(builder:(c,setDialogState)=>AlertDialog(
+      title:const Text('Your profile'),
+      content:Column(mainAxisSize:MainAxisSize.min,children:[
+        GestureDetector(onTap:()async{final picked=await FilePicker.platform.pickFiles(type:FileType.image,withData:true);if(picked==null)return;final bytes=picked.files.single.bytes;if(bytes==null)return;try{final codec=await ui.instantiateImageCodec(bytes,targetWidth:96,targetHeight:96);final frame=await codec.getNextFrame();final data=await frame.image.toByteData(format:ui.ImageByteFormat.png);if(data!=null)setDialogState(()=>avatar=base64Encode(data.buffer.asUint8List()));codec.dispose();frame.image.dispose();}catch(_){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Could not process profile image')));}},child:CircleAvatar(radius:38,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.add_a_photo):null)),
+        const SizedBox(height:12),
+        TextField(controller:ctrl,decoration:const InputDecoration(labelText:'Display name')),
+        TextButton(onPressed:()=>setDialogState(()=>avatar=null),child:const Text('Remove photo')),
+      ]),
+      actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Save')])
+    )));
+    if(result==true&&ctrl.text.trim().isNotEmpty){await LocalStore.setProfile(ctrl.text.trim(),avatar);_reload();}
+  }
   Future<void> _newChat() async {final nameCtrl=TextEditingController(); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('New conversation'),content:TextField(controller:nameCtrl,autofocus:true,decoration:const InputDecoration(labelText:'Contact name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,nameCtrl.text.trim()),child:const Text('Create'))])); if(name==null||name.isEmpty)return; final id=DateTime.now().microsecondsSinceEpoch.toString(); await LocalStore.addChat(id,name); _reload(); if(!mounted)return; await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:id,chatName:name))); _reload();}
   Future<void> _backup() async {try{final data=await LocalStore.export();final dir=await getApplicationDocumentsDirectory();final f=File('${dir.path}/nexus-backup-${DateTime.now().millisecondsSinceEpoch}.json');await f.writeAsString(jsonEncode(data));await Share.shareXFiles([XFile(f.path)],text:'Nexus local backup');}catch(e){_snack('Backup failed: $e');}}
   Future<void> _restore() async {try{final r=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['json'],withData:true);if(r==null)return;final bytes=r.files.single.bytes;if(bytes==null)throw Exception('Could not read backup');final data=jsonDecode(utf8.decode(bytes)) as Map<String,dynamic>;await LocalStore.restore(data);_reload();_snack('Backup restored');}catch(e){_snack('Restore failed: $e');}}
@@ -104,8 +124,11 @@ class _ConversationPageState extends State<ConversationPage>{
  Future<void> _waitIce()async{for(var i=0;i<80;i++){if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;await Future.delayed(const Duration(milliseconds:250));}}
  String _pack(Map<String,dynamic> m)=>'nexus://v2/${base64Url.encode(gzip.encode(utf8.encode(jsonEncode(m)))).replaceAll('=','')}';
  Map<String,dynamic> _unpack(String s){var v=s.trim().replaceAll(RegExp(r'\s+'),'');final z=v.startsWith('nexus://v2/');if(z)v=v.substring(11);else if(v.startsWith('nexus://connect/'))v=v.substring(16);final b=base64Url.decode(base64Url.normalize(v));return jsonDecode(utf8.decode(z?gzip.decode(b):b)) as Map<String,dynamic>;}
- Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
- Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: send it back');await Share.share(_link.text);}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');
+      final inviter=p['p'];
+      if(inviter is Map){final accepted=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('Invitation from'),content:Column(mainAxisSize:MainAxisSize.min,children:[CircleAvatar(radius:38,backgroundImage:(inviter['a'] is String)?MemoryImage(base64Decode(inviter['a'] as String)):null,child:inviter['a']==null?const Icon(Icons.person):null),),const SizedBox(height:10),Text((inviter['n'] as String?)?.isNotEmpty==true?inviter['n'] as String:'Nexus user')]),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Decline')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Accept'))]));if(accepted!=true)return;}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: send it back');await Share.share(_link.text);}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
