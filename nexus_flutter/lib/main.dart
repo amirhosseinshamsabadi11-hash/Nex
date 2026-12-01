@@ -161,6 +161,33 @@ class _ConversationPageState extends State<ConversationPage>{
  Future<void> _waitIce()async{for(var i=0;i<80;i++){if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;await Future.delayed(const Duration(milliseconds:250));}}
  String _pack(Map<String,dynamic> m)=>'nexus://v2/${base64Url.encode(gzip.encode(utf8.encode(jsonEncode(m)))).replaceAll('=','')}';
  Map<String,dynamic> _unpack(String s){var v=s.trim().replaceAll(RegExp(r'\s+'),'');final z=v.startsWith('nexus://v2/');if(z)v=v.substring(11);else if(v.startsWith('nexus://connect/'))v=v.substring(16);final b=base64Url.decode(base64Url.normalize(v));return jsonDecode(utf8.decode(z?gzip.decode(b):b)) as Map<String,dynamic>;}
+ Future<void> _exportConfig() async {
+  try {
+    if (_link.text.trim().isEmpty) throw Exception('Create or import a connection configuration first');
+    final packet = _unpack(_link.text);
+    final bytes = gzip.encode(utf8.encode(jsonEncode(packet)));
+    final path = await FilePicker.platform.saveFile(
+      fileName: packet['kind'] == 'offer' ? 'Nexus-invite.nexus' : 'Nexus-answer.nexus',
+      bytes: Uint8List.fromList(bytes),
+    );
+    if (path != null) {
+      await Share.shareXFiles([XFile(path)], text: packet['kind'] == 'offer' ? 'Nexus invitation' : 'Nexus connection answer');
+    }
+  } catch (e) { _snack('Could not export config: $e'); }
+ }
+ Future<void> _importConfig() async {
+  try {
+    final result = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['nexus'], withData: true);
+    if (result == null || result.files.isEmpty) return;
+    final bytes = result.files.single.bytes;
+    if (bytes == null) throw Exception('Could not read configuration file');
+    final decoded = utf8.decode(gzip.decode(bytes));
+    final packet = jsonDecode(decoded) as Map<String,dynamic>;
+    if (packet['kind'] != 'offer' && packet['kind'] != 'answer') throw Exception('Unsupported configuration');
+    setState(() => _link.text = _pack(packet));
+    _snack(packet['kind'] == 'offer' ? 'Invitation config loaded. Tap Accept invite.' : 'Answer config loaded. Tap Apply answer.');
+  } catch (e) { _snack('Could not import config: $e'); }
+ }
  Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');
       final inviter=p['p'];
@@ -193,7 +220,7 @@ class _ConversationPageState extends State<ConversationPage>{
         );
         if (accepted != true) return;
       }
-      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: send it back');await Share.share(_link.text);}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: export the answer config and send it back');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
@@ -283,13 +310,14 @@ Widget build(BuildContext context) {
             padding: const EdgeInsets.all(10),
             child: Column(
               children: [
-                TextField(controller: _link, minLines: 1, maxLines: 3, decoration: const InputDecoration(hintText: 'Paste invite or answer link')),
+                TextField(controller: _link, minLines: 1, maxLines: 3, decoration: const InputDecoration(hintText: 'Paste invite or answer link (optional)')),
                 Wrap(
                   spacing: 8,
                   children: [
+                    TextButton.icon(onPressed: _importConfig, icon: const Icon(Icons.upload_file), label: const Text('Import config')),
+                    TextButton.icon(onPressed: _exportConfig, icon: const Icon(Icons.save_alt), label: const Text('Export config')),
                     TextButton.icon(onPressed: _accept, icon: const Icon(Icons.login), label: const Text('Accept invite')),
                     TextButton.icon(onPressed: _apply, icon: const Icon(Icons.check), label: const Text('Apply answer')),
-                    TextButton.icon(onPressed: _copy, icon: const Icon(Icons.copy), label: const Text('Copy')),
                   ],
                 ),
               ],
