@@ -237,6 +237,7 @@ Widget build(BuildContext context) {
     ),
   );
 }
+}
 
 class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _IncomingTransfer(this.name,this.size,this.total); }
 class _TransferMessage { final String name; final int size; final bool mine; Uint8List? bytes; double progress=0; bool complete=false; _TransferMessage(this.name,this.size,this.mine); }
