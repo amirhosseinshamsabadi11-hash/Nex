@@ -78,20 +78,57 @@ class _ChatListPageState extends State<ChatListPage> {
   @override void initState(){super.initState();_reload();}
   void _reload(){_future=LocalStore.chats(); if(mounted)setState((){});}
   Future<void> _profile() async {
-    final current=await LocalStore.profileData();
-    final ctrl=TextEditingController(text:current['name'] as String? ?? 'Nexus User');
-    String? avatar=current['avatar'] as String?;
-    final result=await showDialog<bool>(context:context,builder:(c)=>StatefulBuilder(builder:(c,setDialogState)=>AlertDialog(
-      title:const Text('Your profile'),
-      content:Column(mainAxisSize:MainAxisSize.min,children:[
-        GestureDetector(onTap:()async{final picked=await FilePicker.platform.pickFiles(type:FileType.image,withData:true);if(picked==null)return;final bytes=picked.files.single.bytes;if(bytes==null)return;try{final codec=await ui.instantiateImageCodec(bytes,targetWidth:96,targetHeight:96);final frame=await codec.getNextFrame();final data=await frame.image.toByteData(format:ui.ImageByteFormat.png);if(data!=null)setDialogState(()=>avatar=base64Encode(data.buffer.asUint8List()));codec.dispose();frame.image.dispose();}catch(_){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Could not process profile image')));}},child:CircleAvatar(radius:38,backgroundImage:avatar==null?null:MemoryImage(base64Decode(avatar!)),child:avatar==null?const Icon(Icons.add_a_photo):null)),
-        const SizedBox(height:12),
-        TextField(controller:ctrl,decoration:const InputDecoration(labelText:'Display name')),
-        TextButton(onPressed:()=>setDialogState(()=>avatar=null),child:const Text('Remove photo')),
-      ]),
-      actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Save')])
-    )));
-    if(result==true&&ctrl.text.trim().isNotEmpty){await LocalStore.setProfile(ctrl.text.trim(),avatar);_reload();}
+    final current = await LocalStore.profileData();
+    final ctrl = TextEditingController(text: current['name'] as String? ?? 'Nexus User');
+    String? avatar = current['avatar'] as String?;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Your profile'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GestureDetector(
+                onTap: () async {
+                  final picked = await FilePicker.platform.pickFiles(type: FileType.image, withData: true);
+                  if (picked == null) return;
+                  final bytes = picked.files.single.bytes;
+                  if (bytes == null) return;
+                  try {
+                    final codec = await ui.instantiateImageCodec(bytes, targetWidth: 96, targetHeight: 96);
+                    final frame = await codec.getNextFrame();
+                    final data = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+                    if (data != null) setDialogState(() => avatar = base64Encode(data.buffer.asUint8List()));
+                    codec.dispose();
+                    frame.image.dispose();
+                  } catch (_) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not process profile image')));
+                  }
+                },
+                child: CircleAvatar(
+                  radius: 38,
+                  backgroundImage: avatar == null ? null : MemoryImage(base64Decode(avatar!)),
+                  child: avatar == null ? const Icon(Icons.add_a_photo) : null,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(controller: ctrl, decoration: const InputDecoration(labelText: 'Display name')),
+              TextButton(onPressed: () => setDialogState(() => avatar = null), child: const Text('Remove photo')),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Save')),
+          ],
+        ),
+      ),
+    );
+    if (result == true && ctrl.text.trim().isNotEmpty) {
+      await LocalStore.setProfile(ctrl.text.trim(), avatar);
+      _reload();
+    }
+    ctrl.dispose();
   }
   Future<void> _newChat() async {final nameCtrl=TextEditingController(); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('New conversation'),content:TextField(controller:nameCtrl,autofocus:true,decoration:const InputDecoration(labelText:'Contact name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,nameCtrl.text.trim()),child:const Text('Create'))])); if(name==null||name.isEmpty)return; final id=DateTime.now().microsecondsSinceEpoch.toString(); await LocalStore.addChat(id,name); _reload(); if(!mounted)return; await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:id,chatName:name))); _reload();}
   Future<void> _backup() async {try{final data=await LocalStore.export();final dir=await getApplicationDocumentsDirectory();final f=File('${dir.path}/nexus-backup-${DateTime.now().millisecondsSinceEpoch}.json');await f.writeAsString(jsonEncode(data));await Share.shareXFiles([XFile(f.path)],text:'Nexus local backup');}catch(e){_snack('Backup failed: $e');}}
@@ -127,7 +164,35 @@ class _ConversationPageState extends State<ConversationPage>{
  Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');
       final inviter=p['p'];
-      if(inviter is Map){final accepted=await showDialog<bool>(context:context,builder:(c)=>AlertDialog(title:const Text('Invitation from'),content:Column(mainAxisSize:MainAxisSize.min,children:[CircleAvatar(radius:38,backgroundImage:(inviter['a'] is String)?MemoryImage(base64Decode(inviter['a'] as String)):null,child:inviter['a']==null?const Icon(Icons.person):null),),const SizedBox(height:10),Text((inviter['n'] as String?)?.isNotEmpty==true?inviter['n'] as String:'Nexus user')]),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('Decline')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('Accept'))]));if(accepted!=true)return;}
+      if (inviter is Map) {
+        final inviterName = (inviter['n'] as String?)?.isNotEmpty == true
+            ? inviter['n'] as String
+            : 'Nexus user';
+        final avatarData = inviter['a'];
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Invitation from'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CircleAvatar(
+                  radius: 38,
+                  backgroundImage: avatarData is String ? MemoryImage(base64Decode(avatarData)) : null,
+                  child: avatarData is String ? null : const Icon(Icons.person),
+                ),
+                const SizedBox(height: 10),
+                Text(inviterName),
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Decline')),
+              FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Accept')),
+            ],
+          ),
+        );
+        if (accepted != true) return;
+      }
       setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: send it back');await Share.share(_link.text);}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
