@@ -128,7 +128,115 @@ class _ConversationPageState extends State<ConversationPage>{RTCPeerConnection? 
  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
  Future<void> _close()async{try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;}
  @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_close();super.dispose();}
- @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[Text(widget.chatName),Text(_status,style:const TextStyle(fontSize:11,color:Colors.white60))]),actions:[IconButton(tooltip:'Create invite',onPressed:_busy?null:_createOffer,icon:const Icon(Icons.link)),IconButton(tooltip:'Close connection',onPressed:_close,icon:const Icon(Icons.call_end))]),body:Column(children:[Material(color:const Color(0xff17212b),child:Padding(padding:const EdgeInsets.all(10),child:Column(children:[TextField(controller:_link,minLines:1,maxLines:3,decoration:const InputDecoration(hintText:'Paste invite or answer link')),Wrap(spacing:8,children:[TextButton.icon(onPressed:_accept,icon:const Icon(Icons.login),label:const Text('Accept invite')),TextButton.icon(onPressed:_apply,icon:const Icon(Icons.check),label:const Text('Apply answer')),TextButton.icon(onPressed:_copy,icon:const Icon(Icons.copy),label:const Text('Copy'))])]))),Expanded(child:ListView(padding:const EdgeInsets.all(12),children:[..._messages.map((m){final mine=(m['mine'] as int)==1;return Align(alignment:mine?Alignment.centerRight:Alignment.centerLeft,child:Container(margin:const EdgeInsets.symmetric(vertical:4),padding:const EdgeInsets.all(12),constraints:BoxConstraints(maxWidth:MediaQuery.of(context).size.width*.78),decoration:BoxDecoration(color:mine?const Color(0xff2b5278):const Color(0xff182533),borderRadius:BorderRadius.circular(16)),child:Text(m['body'] as String)));}),..._transfers.map((m)=>Align(alignment:m.mine?Alignment.centerRight:Alignment.centerLeft,child:Container(margin:const EdgeInsets.symmetric(vertical:4),padding:const EdgeInsets.all(10),decoration:BoxDecoration(color:const Color(0xff182533),borderRadius:BorderRadius.circular(14)),child:Row(mainAxisSize:MainAxisSize.min,children:[const Icon(Icons.insert_drive_file),const SizedBox(width:8),SizedBox(width:150,child:Column(crossAxisSize:CrossAxisSize.start,children:[Text(m.name,maxLines:1,overflow:TextOverflow.ellipsis),Text(m.complete?'${(m.size/1024).toStringAsFixed(1)} KB':'${(m.progress*100).toStringAsFixed(0)}%',style:const TextStyle(fontSize:11)),if(!m.complete)LinearProgressIndicator(value:m.progress)])),if(m.complete)IconButton(onPressed:()=>_saveTransfer(m),icon:const Icon(Icons.download))])))])),SafeArea(child:Padding(padding:const EdgeInsets.all(10),child:Row(children:[Expanded(child:TextField(controller:_input,minLines:1,maxLines:4,onSubmitted:(_)=>_send(),decoration:const InputDecoration(hintText:'Message'))),IconButton(onPressed:_pickFile,icon:const Icon(Icons.attach_file)),IconButton.filled(onPressed:_send,icon:const Icon(Icons.send))]))) ]));}
+ @override
+Widget build(BuildContext context) {
+  return Scaffold(
+    appBar: AppBar(
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(widget.chatName),
+          Text(_status, style: const TextStyle(fontSize: 11, color: Colors.white60)),
+        ],
+      ),
+      actions: [
+        IconButton(tooltip: 'Create invite', onPressed: _busy ? null : _createOffer, icon: const Icon(Icons.link)),
+        IconButton(tooltip: 'Close connection', onPressed: _close, icon: const Icon(Icons.call_end)),
+      ],
+    ),
+    body: Column(
+      children: [
+        Material(
+          color: const Color(0xff17212b),
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Column(
+              children: [
+                TextField(controller: _link, minLines: 1, maxLines: 3, decoration: const InputDecoration(hintText: 'Paste invite or answer link')),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton.icon(onPressed: _accept, icon: const Icon(Icons.login), label: const Text('Accept invite')),
+                    TextButton.icon(onPressed: _apply, icon: const Icon(Icons.check), label: const Text('Apply answer')),
+                    TextButton.icon(onPressed: _copy, icon: const Icon(Icons.copy), label: const Text('Copy')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.all(12),
+            children: [
+              ..._messages.map((m) {
+                final mine = (m['mine'] as int) == 1;
+                return Align(
+                  alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(vertical: 4),
+                    padding: const EdgeInsets.all(12),
+                    constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .78),
+                    decoration: BoxDecoration(
+                      color: mine ? const Color(0xff2b5278) : const Color(0xff182533),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Text(m['body'] as String),
+                  ),
+                );
+              }),
+              ..._transfers.map((m) => Align(
+                alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
+                child: Container(
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(color: const Color(0xff182533), borderRadius: BorderRadius.circular(14)),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.insert_drive_file),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 150,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                            Text(
+                              m.complete ? '${(m.size / 1024).toStringAsFixed(1)} KB' : '${(m.progress * 100).toStringAsFixed(0)}%',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            if (!m.complete) LinearProgressIndicator(value: m.progress),
+                          ],
+                        ),
+                      ),
+                      if (m.complete) IconButton(onPressed: () => _saveTransfer(m), icon: const Icon(Icons.download)),
+                    ],
+                  ),
+                ),
+              )),
+            ],
+          ),
+        ),
+        SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: TextField(controller: _input, minLines: 1, maxLines: 4, onSubmitted: (_) => _send(), decoration: const InputDecoration(hintText: 'Message')),
+                ),
+                IconButton(onPressed: _pickFile, icon: const Icon(Icons.attach_file)),
+                IconButton.filled(onPressed: _send, icon: const Icon(Icons.send)),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
 
 class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _IncomingTransfer(this.name,this.size,this.total); }
 class _TransferMessage { final String name; final int size; final bool mine; Uint8List? bytes; double progress=0; bool complete=false; _TransferMessage(this.name,this.size,this.mine); }
