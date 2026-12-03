@@ -420,7 +420,18 @@ class _ChatListPageState extends State<ChatListPage> {
 class ConversationPage extends StatefulWidget {final String chatId,chatName;const ConversationPage({super.key,required this.chatId,required this.chatName});@override State<ConversationPage> createState()=>_ConversationPageState();}
 class _ConversationPageState extends State<ConversationPage>{
   static final Map<String, _ChatConnection> _connections = {};
-  RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;static const _config={'iceServers':[{'urls':'stun:stun.l.google.com:19302'}]};
+  RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;int _hostCandidates=0, _srflxCandidates=0, _relayCandidates=0, _otherCandidates=0;
+  String _iceState='new', _gatheringState='new', _connectionState='new';
+  static const Map<String, dynamic> _config = {
+    'iceServers': [
+      {'urls': 'stun:stun.l.google.com:19302'},
+      {'urls': 'stun:stun.cloudflare.com:3478'},
+      {'urls': 'stun:global.stun.twilio.com:3478'},
+    ],
+    'iceTransportPolicy': 'all',
+    'bundlePolicy': 'max-bundle',
+    'rtcpMuxPolicy': 'require',
+  };
  @override void initState(){super.initState(); final saved=_connections[widget.chatId]; if(saved!=null){_pc=saved.pc;_dc=saved.dc;if(_dc!=null)_attach(_dc!);_status='Connection retained';} _load();}
  Future<void> _load()async{
   final rows=await LocalStore.messages(widget.chatId); final visible=<Map<String,Object?>>[]; final media=< _TransferMessage>[];
@@ -436,9 +447,46 @@ class _ConversationPageState extends State<ConversationPage>{
  Future<void> _saveMediaRecord(_TransferMessage m,String path)async{await LocalStore.addMessage(widget.chatId,'NEXUS_FILE_RECORD:${jsonEncode({'name':m.name,'size':m.size,'path':path})}',m.mine);}
 
  void _statusSet(String s){if(mounted)setState(()=>_status=s);}
- Future<void> _peer()async{await _close();_pc=await createPeerConnection(_config);_connections[widget.chatId]=_ChatConnection(_pc!,null);_pc!.onConnectionState=(s)=>_statusSet('Connection: ${s.name}');_pc!.onDataChannel=(d)=>_attach(d);}
- void _attach(RTCDataChannel d){_dc=d; final pc=_pc; if(pc!=null)_connections[widget.chatId]=_ChatConnection(pc,d);d.onDataChannelState=(s)=>_statusSet('Channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} String body=m.text; String? replyBody; try{final packet=jsonDecode(m.text);if(packet is Map && packet['type']=='nexus_text_v1'){body=packet['body'] as String? ?? '';replyBody=packet['replyBody'] as String?;}}catch(_){} await LocalStore.addMessage(widget.chatId,body,false,replyBody:replyBody);await _load();};}
- Future<void> _waitIce()async{for(var i=0;i<80;i++){if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;await Future.delayed(const Duration(milliseconds:250));}}
+ void _resetIceDiagnostics(){_hostCandidates=0;_srflxCandidates=0;_relayCandidates=0;_otherCandidates=0;_iceState='new';_gatheringState='new';_connectionState='new';}
+ void _recordCandidate(RTCIceCandidate candidate){
+   final line=(candidate.candidate ?? '').toLowerCase();
+   if(line.isEmpty)return;
+   if(line.contains(' typ host')){_hostCandidates++;}
+   else if(line.contains(' typ srflx')){_srflxCandidates++;}
+   else if(line.contains(' typ relay')){_relayCandidates++;}
+   else{_otherCandidates++;}
+   if(mounted)setState((){});
+ }
+ Future<void> _peer()async{
+   await _close();
+   _resetIceDiagnostics();
+   _pc=await createPeerConnection(_config);
+   _connections[widget.chatId]=_ChatConnection(_pc!,null);
+   _pc!.onConnectionState=(s){_connectionState=s.name;_statusSet('Peer connection: ${s.name}');};
+   _pc!.onIceConnectionState=(s){_iceState=s.name;_statusSet('ICE: ${s.name}');};
+   _pc!.onIceGatheringState=(s){_gatheringState=s.name;if(mounted)setState((){});};
+   _pc!.onIceCandidate=(candidate){if(candidate!=null)_recordCandidate(candidate);};
+   _pc!.onDataChannel=(d)=>_attach(d);
+ }
+ void _attach(RTCDataChannel d){_dc=d; final pc=_pc; if(pc!=null)_connections[widget.chatId]=_ChatConnection(pc,d);d.onDataChannelState=(s)=>_statusSet('Data channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} String body=m.text; String? replyBody; try{final packet=jsonDecode(m.text);if(packet is Map && packet['type']=='nexus_text_v1'){body=packet['body'] as String? ?? '';replyBody=packet['replyBody'] as String?;}}catch(_){} await LocalStore.addMessage(widget.chatId,body,false,replyBody:replyBody);await _load();};}
+ Future<void> _waitIce()async{
+   // SDP exchanged in the .nexus file carries the gathered ICE candidates.
+   // This is the non-trickle ICE flow used by the current manual signaling.
+   for(var i=0;i<120;i++){
+     if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;
+     await Future<void>.delayed(const Duration(milliseconds:250));
+   }
+   _statusSet('ICE gathering timed out; some candidates may be missing');
+ }
+ String _networkDiagnostics()=>[
+   'Nexus Network diagnostics',
+   'Connection: $_connectionState',
+   'ICE: $_iceState',
+   'Gathering: $_gatheringState',
+   'Candidates: host=$_hostCandidates, srflx=$_srflxCandidates, relay=$_relayCandidates, other=$_otherCandidates',
+   'Transport: WebRTC ICE with public STUN; TURN is not configured',
+ ].join('\n');
+ Future<void> _copyDiagnostics()async{await Clipboard.setData(ClipboardData(text:_networkDiagnostics()));_snack('Network diagnostics copied');}
  String _pack(Map<String,dynamic> m)=>'nexus://v2/${base64Url.encode(gzip.encode(utf8.encode(jsonEncode(m)))).replaceAll('=','')}';
  Map<String,dynamic> _unpack(String s){var v=s.trim().replaceAll(RegExp(r'\s+'),'');final z=v.startsWith('nexus://v2/');if(z)v=v.substring(11);else if(v.startsWith('nexus://connect/'))v=v.substring(16);final b=base64Url.decode(base64Url.normalize(v));return jsonDecode(utf8.decode(z?gzip.decode(b):b)) as Map<String,dynamic>;}
  Future<void> _exportConfig() async {
@@ -468,7 +516,7 @@ class _ConversationPageState extends State<ConversationPage>{
     _snack(packet['kind'] == 'offer' ? 'Invitation config loaded. Tap Accept invite.' : 'Answer config loaded. Tap Apply answer.');
   } catch (e) { _snack('Could not import config: $e'); }
  }
- Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready: share it with contact');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready. Share the .nexus file; ICE candidates are included.');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');
       final inviter=p['p'];
       if (inviter is Map) {
@@ -500,8 +548,8 @@ class _ConversationPageState extends State<ConversationPage>{
         );
         if (accepted != true) return;
       }
-      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready: export the answer config and send it back');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
- Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied');}catch(e){_snack('Could not apply answer: $e');}}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied. Waiting for direct ICE connectivity...');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
   try {
@@ -612,6 +660,21 @@ Widget build(BuildContext context) {
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 6),
                 Text(_status, style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(11),
+                  decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(12)),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Text('Direct connection diagnostics', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                    const SizedBox(height: 6),
+                    Text('ICE: $_iceState  ·  Gathering: $_gatheringState', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                    Text('Candidates  host: $_hostCandidates  srflx: $_srflxCandidates  relay: $_relayCandidates', style: const TextStyle(fontSize: 11, color: Colors.white70)),
+                    const SizedBox(height: 5),
+                    const Text('Direct P2P only. TURN is not configured in v1.', style: TextStyle(fontSize: 10, color: Colors.white54)),
+                    Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: _copyDiagnostics, icon: const Icon(Icons.copy, size: 15), label: const Text('Copy diagnostics'))),
+                  ]),
+                ),
                 const SizedBox(height: 14),
                 TextField(
                   controller: _link,
