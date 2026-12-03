@@ -72,20 +72,44 @@ class _BootstrapPageState extends State<BootstrapPage> {
   @override Widget build(BuildContext context)=>FutureBuilder<String>(future:LocalStore.profile(),builder:(c,s){if(!s.hasData)return const Scaffold(body:Center(child:CircularProgressIndicator()));return ChatListPage();});
 }
 
-class ChatListPage extends StatefulWidget { const ChatListPage({super.key}); @override State<ChatListPage> createState()=>_ChatListPageState(); }
+class ChatListPage extends StatefulWidget {
+  const ChatListPage({super.key});
+  @override
+  State<ChatListPage> createState() => _ChatListPageState();
+}
+
 class _ChatListPageState extends State<ChatListPage> {
-  Future<List<Map<String,Object?>>>? _future;
-  @override void initState(){super.initState();_reload();}
-  void _reload(){_future=LocalStore.chats(); if(mounted)setState((){});}
+  Future<List<Map<String, Object?>>>? _future;
+  final TextEditingController _search = TextEditingController();
+  String _query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+    _search.addListener(() => setState(() => _query = _search.text.trim().toLowerCase()));
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  void _reload() {
+    _future = LocalStore.chats();
+    if (mounted) setState(() {});
+  }
+
   Future<void> _profile() async {
     final current = await LocalStore.profileData();
     final ctrl = TextEditingController(text: current['name'] as String? ?? 'Nexus User');
     String? avatar = current['avatar'] as String?;
     final result = await showDialog<bool>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Your profile'),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Edit profile'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -103,38 +127,294 @@ class _ChatListPageState extends State<ChatListPage> {
                     codec.dispose();
                     frame.image.dispose();
                   } catch (_) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not process profile image')));
+                    _snack('Could not process profile image');
                   }
                 },
                 child: CircleAvatar(
-                  radius: 38,
+                  radius: 42,
                   backgroundImage: avatar == null ? null : MemoryImage(base64Decode(avatar!)),
-                  child: avatar == null ? const Icon(Icons.add_a_photo) : null,
+                  child: avatar == null ? const Icon(Icons.camera_alt_outlined, size: 28) : null,
                 ),
               ),
-              const SizedBox(height: 12),
-              TextField(controller: ctrl, decoration: const InputDecoration(labelText: 'Display name')),
-              TextButton(onPressed: () => setDialogState(() => avatar = null), child: const Text('Remove photo')),
+              const SizedBox(height: 16),
+              TextField(controller: ctrl, autofocus: true, decoration: const InputDecoration(labelText: 'Your name')),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(onPressed: () => setDialogState(() => avatar = null), child: const Text('Remove photo')),
+              ),
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Save')),
+            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Save')),
           ],
         ),
       ),
     );
     if (result == true && ctrl.text.trim().isNotEmpty) {
       await LocalStore.setProfile(ctrl.text.trim(), avatar);
-      _reload();
+      if (mounted) setState(() {});
     }
     ctrl.dispose();
   }
-  Future<void> _newChat() async {final nameCtrl=TextEditingController(); final name=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('New conversation'),content:TextField(controller:nameCtrl,autofocus:true,decoration:const InputDecoration(labelText:'Contact name')),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,nameCtrl.text.trim()),child:const Text('Create'))])); if(name==null||name.isEmpty)return; final id=DateTime.now().microsecondsSinceEpoch.toString(); await LocalStore.addChat(id,name); _reload(); if(!mounted)return; await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:id,chatName:name))); _reload();}
-  Future<void> _backup() async {try{final data=await LocalStore.export();final dir=await getApplicationDocumentsDirectory();final f=File('${dir.path}/nexus-backup-${DateTime.now().millisecondsSinceEpoch}.json');await f.writeAsString(jsonEncode(data));await Share.shareXFiles([XFile(f.path)],text:'Nexus local backup');}catch(e){_snack('Backup failed: $e');}}
-  Future<void> _restore() async {try{final r=await FilePicker.platform.pickFiles(type:FileType.custom,allowedExtensions:['json'],withData:true);if(r==null)return;final bytes=r.files.single.bytes;if(bytes==null)throw Exception('Could not read backup');final data=jsonDecode(utf8.decode(bytes)) as Map<String,dynamic>;await LocalStore.restore(data);_reload();_snack('Backup restored');}catch(e){_snack('Restore failed: $e');}}
-  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
-  @override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Nexus'),actions:[IconButton(tooltip:'Profile',onPressed:_profile,icon:const Icon(Icons.person_outline)),PopupMenuButton<String>(onSelected:(v){if(v=='backup')_backup();if(v=='restore')_restore();},itemBuilder:(_)=>const [PopupMenuItem(value:'backup',child:Text('Back up chats')),PopupMenuItem(value:'restore',child:Text('Restore backup'))])]),floatingActionButton:FloatingActionButton(onPressed:_newChat,child:const Icon(Icons.edit)),body:FutureBuilder<List<Map<String,Object?>>>(future:_future,builder:(c,s){if(!s.hasData)return const Center(child:CircularProgressIndicator());final chats=s.data!;if(chats.isEmpty)return const Center(child:Text('No conversations yet\nTap compose to start a chat',textAlign:TextAlign.center));return ListView.separated(itemCount:chats.length,separatorBuilder:(_,__)=>const Divider(height:1,indent:72),itemBuilder:(c,i){final x=chats[i];final name=x['name'] as String;final last=x['lastMessage'] as String? ?? 'Tap to open conversation';return ListTile(leading:CircleAvatar(child:Text(name.isEmpty?'?':name[0].toUpperCase())),title:Text(name),subtitle:Text(last,maxLines:1,overflow:TextOverflow.ellipsis),onTap:()async{await Navigator.push(context,MaterialPageRoute(builder:(_)=>ConversationPage(chatId:x['id'] as String,chatName:name)));_reload();},onLongPress:()async{final ctrl=TextEditingController(text:name);final n=await showDialog<String>(context:context,builder:(c)=>AlertDialog(title:const Text('Rename conversation'),content:TextField(controller:ctrl),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(c,ctrl.text.trim()),child:const Text('Save'))]));if(n!=null&&n.isNotEmpty){await LocalStore.renameChat(x['id'] as String,n);_reload();}});});}));
+
+  Future<void> _newChat() async {
+    final nameCtrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('New message'),
+        content: TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(hintText: 'Contact name')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(c, nameCtrl.text.trim()), child: const Text('Create')),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (name == null || name.isEmpty) return;
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    await LocalStore.addChat(id, name);
+    _reload();
+    if (!mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => ConversationPage(chatId: id, chatName: name)));
+    _reload();
+  }
+
+  Future<void> _backup() async {
+    try {
+      final data = await LocalStore.export();
+      final dir = await getApplicationDocumentsDirectory();
+      final f = File('${dir.path}/nexus-backup-${DateTime.now().millisecondsSinceEpoch}.json');
+      await f.writeAsString(jsonEncode(data));
+      await Share.shareXFiles([XFile(f.path)], text: 'Nexus local backup');
+    } catch (e) {
+      _snack('Backup failed: $e');
+    }
+  }
+
+  Future<void> _restore() async {
+    try {
+      final r = await FilePicker.platform.pickFiles(type: FileType.custom, allowedExtensions: ['json'], withData: true);
+      if (r == null) return;
+      final bytes = r.files.single.bytes;
+      if (bytes == null) throw Exception('Could not read backup');
+      final data = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      await LocalStore.restore(data);
+      _reload();
+      _snack('Backup restored');
+    } catch (e) {
+      _snack('Restore failed: $e');
+    }
+  }
+
+  void _snack(String s) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
+  }
+
+  Widget _avatar(String name, {double radius = 27}) {
+    final colors = <Color>[
+      const Color(0xff579bd8), const Color(0xffe08a55), const Color(0xff8e83cf),
+      const Color(0xff55a99a), const Color(0xffc16f91), const Color(0xff8b9d58),
+    ];
+    final index = name.codeUnits.fold<int>(0, (a, b) => a + b) % colors.length;
+    return CircleAvatar(
+      radius: radius,
+      backgroundColor: colors[index],
+      child: Text(name.trim().isEmpty ? '?' : name.trim()[0].toUpperCase(),
+          style: TextStyle(color: Colors.white, fontSize: radius * .82, fontWeight: FontWeight.w500)),
+    );
+  }
+
+  String _timeLabel(Object? value) {
+    if (value is! int) return '';
+    final date = DateTime.fromMillisecondsSinceEpoch(value);
+    final now = DateTime.now();
+    if (date.year == now.year && date.month == now.month && date.day == now.day) {
+      return '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+    }
+    if (now.difference(date).inDays < 7) {
+      const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+      return days[date.weekday - 1];
+    }
+    return '${date.day}/${date.month}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      backgroundColor: const Color(0xff0e1621),
+      appBar: AppBar(
+        backgroundColor: const Color(0xff17212b),
+        surfaceTintColor: Colors.transparent,
+        titleSpacing: 18,
+        title: const Text('Nexus', style: TextStyle(fontSize: 21, fontWeight: FontWeight.w600)),
+        actions: [
+          PopupMenuButton<String>(
+            onSelected: (v) {
+              if (v == 'profile') _profile();
+              if (v == 'backup') _backup();
+              if (v == 'restore') _restore();
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'profile', child: ListTile(leading: Icon(Icons.person_outline), title: Text('My profile'), contentPadding: EdgeInsets.zero)),
+              PopupMenuItem(value: 'backup', child: ListTile(leading: Icon(Icons.backup_outlined), title: Text('Back up chats'), contentPadding: EdgeInsets.zero)),
+              PopupMenuItem(value: 'restore', child: ListTile(leading: Icon(Icons.settings_backup_restore), title: Text('Restore backup'), contentPadding: EdgeInsets.zero)),
+            ],
+          ),
+        ],
+      ),
+      drawer: Drawer(
+        backgroundColor: const Color(0xff17212b),
+        child: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FutureBuilder<Map<String, Object?>>(
+                future: LocalStore.profileData(),
+                builder: (context, snapshot) {
+                  final p = snapshot.data;
+                  final name = p?['name'] as String? ?? 'Nexus User';
+                  final avatar = p?['avatar'] as String?;
+                  return Container(
+                    height: 160,
+                    padding: const EdgeInsets.all(18),
+                    color: const Color(0xff2b5278),
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.end, children: [
+                      CircleAvatar(radius: 27, backgroundImage: avatar == null ? null : MemoryImage(base64Decode(avatar)), child: avatar == null ? const Icon(Icons.person) : null),
+                      const SizedBox(height: 10),
+                      Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                      const Text('Nexus Messenger', style: TextStyle(fontSize: 12, color: Colors.white70)),
+                    ]),
+                  );
+                },
+              ),
+              ListTile(leading: const Icon(Icons.person_outline), title: const Text('My profile'), onTap: () { Navigator.pop(context); _profile(); }),
+              ListTile(leading: const Icon(Icons.group_outlined), title: const Text('Contacts'), onTap: () => Navigator.pop(context)),
+              ListTile(leading: const Icon(Icons.bookmark_border), title: const Text('Saved messages'), onTap: () => Navigator.pop(context)),
+              const Divider(),
+              ListTile(leading: const Icon(Icons.backup_outlined), title: const Text('Back up chats'), onTap: () { Navigator.pop(context); _backup(); }),
+              ListTile(leading: const Icon(Icons.settings_backup_restore), title: const Text('Restore backup'), onTap: () { Navigator.pop(context); _restore(); }),
+            ],
+          ),
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        backgroundColor: const Color(0xff2aabee),
+        foregroundColor: Colors.white,
+        onPressed: _newChat,
+        child: const Icon(Icons.edit),
+      ),
+      body: Column(
+        children: [
+          Container(
+            color: const Color(0xff17212b),
+            padding: const EdgeInsets.fromLTRB(12, 5, 12, 10),
+            child: TextField(
+              controller: _search,
+              decoration: InputDecoration(
+                hintText: 'Search',
+                prefixIcon: const Icon(Icons.search, size: 21),
+                suffixIcon: _query.isEmpty ? null : IconButton(icon: const Icon(Icons.close), onPressed: _search.clear),
+                filled: true,
+                fillColor: const Color(0xff242f3d),
+                contentPadding: const EdgeInsets.symmetric(vertical: 0),
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none),
+              ),
+            ),
+          ),
+          Expanded(
+            child: FutureBuilder<List<Map<String, Object?>>>(
+              future: _future,
+              builder: (context, snapshot) {
+                if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+                final chats = snapshot.data!.where((chat) {
+                  final name = (chat['name'] as String).toLowerCase();
+                  final last = (chat['lastMessage'] as String? ?? '').toLowerCase();
+                  return _query.isEmpty || name.contains(_query) || last.contains(_query);
+                }).toList();
+                if (chats.isEmpty) {
+                  return Center(
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(_query.isEmpty ? Icons.forum_outlined : Icons.search_off, size: 54, color: Colors.white30),
+                      const SizedBox(height: 12),
+                      Text(_query.isEmpty ? 'No conversations yet' : 'No results found', style: theme.textTheme.titleMedium?.copyWith(color: Colors.white70)),
+                      if (_query.isEmpty) const Padding(
+                        padding: EdgeInsets.only(top: 6),
+                        child: Text('Tap the compose button to start a chat', style: TextStyle(color: Colors.white38)),
+                      ),
+                    ]),
+                  );
+                }
+                return ListView.separated(
+                  itemCount: chats.length,
+                  separatorBuilder: (_, __) => const Divider(height: 1, indent: 82, color: Color(0xff202b36)),
+                  itemBuilder: (context, i) {
+                    final chat = chats[i];
+                    final name = chat['name'] as String;
+                    final last = chat['lastMessage'] as String? ?? 'Tap to open conversation';
+                    final time = _timeLabel(chat['lastTime'] ?? chat['created']);
+                    return InkWell(
+                      onTap: () async {
+                        await Navigator.push(context, MaterialPageRoute(builder: (_) => ConversationPage(chatId: chat['id'] as String, chatName: name)));
+                        _reload();
+                      },
+                      onLongPress: () async {
+                        final ctrl = TextEditingController(text: name);
+                        final n = await showDialog<String>(
+                          context: context,
+                          builder: (c) => AlertDialog(
+                            title: const Text('Edit chat name'),
+                            content: TextField(controller: ctrl),
+                            actions: [
+                              TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
+                              FilledButton(onPressed: () => Navigator.pop(c, ctrl.text.trim()), child: const Text('Save')),
+                            ],
+                          ),
+                        );
+                        ctrl.dispose();
+                        if (n != null && n.isNotEmpty) {
+                          await LocalStore.renameChat(chat['id'] as String, n);
+                          _reload();
+                        }
+                      },
+                      child: SizedBox(
+                        height: 76,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                          child: Row(
+                            children: [
+                              _avatar(name, radius: 28),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(children: [
+                                      Expanded(child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: Color(0xfff5f5f5)))),
+                                      Text(time, style: const TextStyle(fontSize: 12, color: Color(0xff7f91a4))),
+                                    ]),
+                                    const SizedBox(height: 5),
+                                    Text(last, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14, color: Color(0xff8b9bab))),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class ConversationPage extends StatefulWidget {final String chatId,chatName;const ConversationPage({super.key,required this.chatId,required this.chatName});@override State<ConversationPage> createState()=>_ConversationPageState();}
@@ -287,117 +567,444 @@ class _ConversationPageState extends State<ConversationPage>{
  @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_topPlayer.dispose();super.dispose();}
  @override
 Widget build(BuildContext context) {
-  return Scaffold(
-    appBar: AppBar(
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(widget.chatName),
-          Text(_status, style: const TextStyle(fontSize: 11, color: Colors.white60)),
-        ],
+  const bg = Color(0xff0e1621);
+  const panel = Color(0xff17212b);
+  const incoming = Color(0xff182533);
+  const outgoing = Color(0xff2b5278);
+  const accent = Color(0xff2aabee);
+
+  String clockLabel(Object? value) {
+    final millis = value is int ? value : 0;
+    if (millis == 0) return '';
+    final d = DateTime.fromMillisecondsSinceEpoch(millis);
+    return '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+  }
+
+  void showConnectionSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      actions: [
-        IconButton(tooltip: 'Create invite', onPressed: _busy ? null : _createOffer, icon: const Icon(Icons.link)),
-        IconButton(tooltip: 'Close connection', onPressed: _close, icon: const Icon(Icons.call_end)),
-      ],
-    ),
-    body: Column(
-      children: [
-        Material(
-          color: const Color(0xff17212b),
-          child: Padding(
-            padding: const EdgeInsets.all(10),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            18, 12, 18, 18 + MediaQuery.of(sheetContext).viewInsets.bottom,
+          ),
+          child: SingleChildScrollView(
             child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(controller: _link, minLines: 1, maxLines: 3, decoration: const InputDecoration(hintText: 'Paste invite or answer link (optional)')),
+                Center(
+                  child: Container(
+                    width: 38, height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                const Text('Connection settings',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                const SizedBox(height: 6),
+                Text(_status, style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _link,
+                  minLines: 2,
+                  maxLines: 5,
+                  style: const TextStyle(fontSize: 13),
+                  decoration: InputDecoration(
+                    hintText: 'Paste invite or answer configuration',
+                    filled: true,
+                    fillColor: bg,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
                 Wrap(
-                  spacing: 8,
+                  spacing: 8, runSpacing: 8,
                   children: [
-                    TextButton.icon(onPressed: _importConfig, icon: const Icon(Icons.upload_file), label: const Text('Import config')),
-                    TextButton.icon(onPressed: _exportConfig, icon: const Icon(Icons.save_alt), label: const Text('Export config')),
-                    TextButton.icon(onPressed: _accept, icon: const Icon(Icons.login), label: const Text('Accept invite')),
-                    TextButton.icon(onPressed: _apply, icon: const Icon(Icons.check), label: const Text('Apply answer')),
+                    OutlinedButton.icon(
+                      onPressed: _importConfig,
+                      icon: const Icon(Icons.file_open, size: 18),
+                      label: const Text('Import .nexus'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _exportConfig,
+                      icon: const Icon(Icons.ios_share, size: 18),
+                      label: const Text('Export .nexus'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: _busy ? null : _createOffer,
+                      icon: const Icon(Icons.add_link, size: 18),
+                      label: const Text('Create invite'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _busy ? null : _accept,
+                      icon: const Icon(Icons.login, size: 18),
+                      label: const Text('Accept invite'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _apply,
+                      icon: const Icon(Icons.check_circle_outline, size: 18),
+                      label: const Text('Apply answer'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _close,
+                      icon: const Icon(Icons.link_off, size: 18),
+                      label: const Text('Disconnect'),
+                    ),
                   ],
                 ),
               ],
             ),
           ),
         ),
-        if(_activeAudio!=null) Material(color:const Color(0xff203447),child:ListTile(leading:const Icon(Icons.music_note),title:Text(_activeAudio!.name,maxLines:1,overflow:TextOverflow.ellipsis),subtitle:const Text('Now playing'),trailing:IconButton(icon:Icon(_topPlaying?Icons.pause:Icons.play_arrow),onPressed:()=>_playTop(_activeAudio!)))),
+      ),
+    );
+  }
+
+  return Scaffold(
+    backgroundColor: bg,
+    appBar: AppBar(
+      backgroundColor: panel,
+      elevation: 0,
+      titleSpacing: 0,
+      title: Row(
+        children: [
+          CircleAvatar(
+            radius: 19,
+            backgroundColor: const Color(0xff356b91),
+            child: Text(
+              widget.chatName.trim().isEmpty
+                  ? '?'
+                  : widget.chatName.trim().characters.first.toUpperCase(),
+              style: const TextStyle(fontWeight: FontWeight.w700, color: Colors.white),
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(widget.chatName,
+                    maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                Row(
+                  children: [
+                    Container(
+                      width: 7, height: 7,
+                      decoration: BoxDecoration(
+                        color: _status.toLowerCase().contains('open') ||
+                                _status.toLowerCase().contains('connected') ||
+                                _status == 'Answer applied'
+                            ? const Color(0xff4dd599) : Colors.white38,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        _status,
+                        maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11, color: Colors.white60),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        IconButton(
+          tooltip: 'Connection settings',
+          onPressed: showConnectionSettings,
+          icon: const Icon(Icons.tune_rounded),
+        ),
+        IconButton(
+          tooltip: 'Disconnect',
+          onPressed: _close,
+          icon: const Icon(Icons.link_off_rounded),
+        ),
+      ],
+    ),
+    body: Column(
+      children: [
+        if (_activeAudio != null)
+          Material(
+            color: const Color(0xff203447),
+            child: ListTile(
+              dense: true,
+              leading: const Icon(Icons.graphic_eq, color: accent),
+              title: Text(_activeAudio!.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: const Text('Now playing', style: TextStyle(fontSize: 11)),
+              trailing: IconButton(
+                icon: Icon(_topPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded),
+                onPressed: () => _playTop(_activeAudio!),
+              ),
+            ),
+          ),
         Expanded(
-          child: ListView(
-            padding: const EdgeInsets.all(12),
-            children: [
-              ..._messages.map((m) {
-                final mine = (m['mine'] as int) == 1;
-                return Align(
-                  alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(vertical: 4),
-                    padding: const EdgeInsets.all(12),
-                    constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .78),
-                    decoration: BoxDecoration(
-                      color: mine ? const Color(0xff2b5278) : const Color(0xff182533),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: GestureDetector(
-                      onLongPress: () => setState(() => _replyTo = m['body'] as String),
-                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                        if ((m['replyBody'] as String?)?.isNotEmpty == true) Container(margin: const EdgeInsets.only(bottom: 6), padding: const EdgeInsets.only(left: 8), decoration: const BoxDecoration(border: Border(left: BorderSide(color: Color(0xff2aabee), width: 3))), child: Text(m['replyBody'] as String, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: Colors.white70))),
-                        Text(m['body'] as String),
-                      ]),
-                    ),
-                  ),
-                );
-              }),
-              ..._transfers.map((m) => Align(
-                alignment: m.mine ? Alignment.centerRight : Alignment.centerLeft,
-                child: GestureDetector(
-                  onLongPress: () => setState(() => _replyTo = _mediaReplyLabel(m)),
-                  child: Container(
-                  margin: const EdgeInsets.symmetric(vertical: 4),
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(color: const Color(0xff182533), borderRadius: BorderRadius.circular(14)),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(_mediaKind(m.name)=='image'?Icons.image:(_mediaKind(m.name)=='audio'?Icons.audio_file:(_mediaKind(m.name)=='video'?Icons.video_file:Icons.insert_drive_file))),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 150,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+          child: Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter, end: Alignment.bottomCenter,
+                colors: [Color(0xff101c29), bg],
+              ),
+            ),
+            child: ListView(
+              controller: _scroll,
+              padding: const EdgeInsets.fromLTRB(10, 16, 10, 18),
+              children: [
+                if (_messages.isEmpty && _transfers.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 90),
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0x99202f3e),
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: const Column(
                           children: [
-                            Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            Text(
-                              m.complete ? '${(m.size / 1024).toStringAsFixed(1)} KB' : '${(m.progress * 100).toStringAsFixed(0)}%',
-                              style: const TextStyle(fontSize: 11),
-                            ),
-                            if (!m.complete) LinearProgressIndicator(value: m.progress),
+                            Icon(Icons.lock_outline, color: Colors.white70, size: 25),
+                            SizedBox(height: 7),
+                            Text('Your messages stay on this device',
+                                style: TextStyle(color: Colors.white70, fontSize: 12)),
+                            SizedBox(height: 3),
+                            Text('Connect to start chatting',
+                                style: TextStyle(color: Colors.white54, fontSize: 11)),
                           ],
                         ),
                       ),
-                      if (m.complete) IconButton(tooltip: _mediaKind(m.name)=='file'?'Save file':'Open media',onPressed:()=>_mediaKind(m.name)=='audio'?_playTop(m):_openTransfer(m),icon:Icon(_mediaKind(m.name)=='file'?Icons.download:(_mediaKind(m.name)=='audio'?Icons.play_circle_outline:Icons.open_in_full))),
-                    ],
+                    ),
                   ),
-                  ),
-                ),
-              )),
-            ],
+                ..._messages.map((m) {
+                  final mine = (m['mine'] as int) == 1;
+                  final body = m['body'] as String? ?? '';
+                  final reply = m['replyBody'] as String?;
+                  return Align(
+                    alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                    child: GestureDetector(
+                      onLongPress: () => setState(() => _replyTo = body),
+                      child: Container(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.of(context).size.width * .80,
+                          minWidth: 76,
+                        ),
+                        margin: const EdgeInsets.symmetric(vertical: 3),
+                        padding: const EdgeInsets.fromLTRB(11, 8, 9, 6),
+                        decoration: BoxDecoration(
+                          color: mine ? outgoing : incoming,
+                          borderRadius: BorderRadius.only(
+                            topLeft: const Radius.circular(15),
+                            topRight: const Radius.circular(15),
+                            bottomLeft: Radius.circular(mine ? 15 : 4),
+                            bottomRight: Radius.circular(mine ? 4 : 15),
+                          ),
+                          boxShadow: const [
+                            BoxShadow(color: Color(0x18000000), blurRadius: 3, offset: Offset(0, 1)),
+                          ],
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (reply?.isNotEmpty == true)
+                              Container(
+                                width: double.infinity,
+                                margin: const EdgeInsets.only(bottom: 7),
+                                padding: const EdgeInsets.fromLTRB(8, 5, 7, 5),
+                                decoration: BoxDecoration(
+                                  color: const Color(0x252aabee),
+                                  border: const Border(left: BorderSide(color: accent, width: 3)),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(reply!,
+                                  maxLines: 2, overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12, color: Color(0xffc5e8fa))),
+                              ),
+                            Text(body, style: const TextStyle(fontSize: 15, height: 1.32)),
+                            const SizedBox(height: 3),
+                            Align(
+                              alignment: Alignment.bottomRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(clockLabel(m['created']),
+                                    style: const TextStyle(fontSize: 10, color: Colors.white60)),
+                                  if (mine) ...[
+                                    const SizedBox(width: 3),
+                                    const Icon(Icons.done_all, size: 14, color: Color(0xff8ed6f8)),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+                ..._transfers.map((m) {
+                  final kind = _mediaKind(m.name);
+                  final mine = m.mine;
+                  final icon = kind == 'image' ? Icons.image_rounded
+                      : kind == 'audio' ? Icons.audio_file_rounded
+                      : kind == 'video' ? Icons.video_file_rounded
+                      : Icons.insert_drive_file_rounded;
+                  return Align(
+                    alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
+                    child: GestureDetector(
+                      onLongPress: () => setState(() => _replyTo = _mediaReplyLabel(m)),
+                      child: Container(
+                        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .82),
+                        margin: const EdgeInsets.symmetric(vertical: 3),
+                        padding: const EdgeInsets.all(9),
+                        decoration: BoxDecoration(
+                          color: mine ? outgoing : incoming,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 43, height: 43,
+                              decoration: BoxDecoration(
+                                color: const Color(0x332aabee),
+                                borderRadius: BorderRadius.circular(11),
+                              ),
+                              child: Icon(icon, color: const Color(0xffa9ddf7), size: 24),
+                            ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: SizedBox(
+                                width: 155,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      m.complete ? '${(m.size / 1024).toStringAsFixed(1)} KB'
+                                          : 'Receiving / sending ${(m.progress * 100).toStringAsFixed(0)}%',
+                                      style: const TextStyle(fontSize: 11, color: Colors.white60),
+                                    ),
+                                    if (!m.complete) ...[
+                                      const SizedBox(height: 5),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(5),
+                                        child: LinearProgressIndicator(value: m.progress, minHeight: 4),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                            if (m.complete)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: kind == 'file' ? 'Save file' : kind == 'audio' ? 'Play audio' : 'Open media',
+                                onPressed: () => kind == 'audio' ? _playTop(m)
+                                    : kind == 'file' ? _saveTransfer(m) : _openTransfer(m),
+                                icon: Icon(kind == 'file' ? Icons.download_rounded
+                                    : kind == 'audio' ? Icons.play_circle_fill_rounded
+                                    : Icons.open_in_full_rounded, color: Colors.white70),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ],
+            ),
           ),
         ),
-        if (_replyTo != null) Container(color: const Color(0xff203447), padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6), child: Row(children: [const Icon(Icons.reply, color: Color(0xff2aabee)), const SizedBox(width: 8), Expanded(child: Text(_replyTo!, maxLines: 1, overflow: TextOverflow.ellipsis)), IconButton(onPressed: () => setState(() => _replyTo = null), icon: const Icon(Icons.close))])),
-        SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(10),
+        if (_replyTo != null)
+          Container(
+            color: panel,
+            padding: const EdgeInsets.fromLTRB(13, 8, 6, 8),
             child: Row(
               children: [
+                const Icon(Icons.reply_rounded, color: accent),
+                const SizedBox(width: 9),
                 Expanded(
-                  child: TextField(controller: _input, minLines: 1, maxLines: 4, onSubmitted: (_) => _send(), decoration: const InputDecoration(hintText: 'Message')),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Replying to', style: TextStyle(color: accent, fontSize: 11, fontWeight: FontWeight.w600)),
+                      Text(_replyTo!, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                    ],
+                  ),
                 ),
-                IconButton(onPressed: _pickFile, icon: const Icon(Icons.attach_file)),
-                IconButton.filled(onPressed: _send, icon: const Icon(Icons.send)),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => setState(() => _replyTo = null),
+                  icon: const Icon(Icons.close, color: Colors.white60),
+                ),
+              ],
+            ),
+          ),
+        Container(
+          color: panel,
+          padding: const EdgeInsets.fromLTRB(8, 7, 8, 7),
+          child: SafeArea(
+            top: false,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                IconButton(
+                  tooltip: 'Attach file',
+                  onPressed: _pickFile,
+                  icon: const Icon(Icons.attach_file_rounded, color: Colors.white70),
+                ),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: bg,
+                      borderRadius: BorderRadius.circular(23),
+                    ),
+                    child: TextField(
+                      controller: _input,
+                      minLines: 1,
+                      maxLines: 5,
+                      onSubmitted: (_) => _send(),
+                      textCapitalization: TextCapitalization.sentences,
+                      style: const TextStyle(fontSize: 15),
+                      decoration: const InputDecoration(
+                        hintText: 'Message',
+                        contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 7),
+                SizedBox(
+                  width: 45, height: 45,
+                  child: FloatingActionButton(
+                    heroTag: 'nexus_send_${widget.chatId}',
+                    elevation: 0,
+                    backgroundColor: accent,
+                    onPressed: _send,
+                    child: const Icon(Icons.send_rounded, color: Colors.white, size: 21),
+                  ),
+                ),
               ],
             ),
           ),
