@@ -22,9 +22,18 @@
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
 
+            <!-- اجرای عادی برنامه از لانچر؛ بدون تغییر حفظ شده است -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- دریافت لینک‌های اختصاصی Nexus مانند nexus://invite/... و nexus://answer/... -->
+            <intent-filter android:label="Nexus links">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nexus" />
             </intent-filter>
 
         </activity>
