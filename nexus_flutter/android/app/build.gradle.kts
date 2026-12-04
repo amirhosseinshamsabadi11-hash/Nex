@@ -10,7 +10,7 @@ kotlin {
 
 extensions.configure<com.android.build.api.dsl.ApplicationExtension> {
     namespace = "com.example.nexus_messenger"
-    compileSdk = 36
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
