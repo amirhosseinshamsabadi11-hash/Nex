@@ -12,6 +12,7 @@ dependencies:
   flutter_webrtc: ^0.12.5
   app_links: ^6.4.1
   share_plus: ^10.1.4
+  receive_sharing_intent: ^1.9.0
   file_picker: ^10.3.10
   video_player: ^2.9.2
   audioplayers: ^6.1.0
