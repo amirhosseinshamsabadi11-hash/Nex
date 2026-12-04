@@ -29,7 +29,7 @@ subprojects {
     if (name == "file_picker") {
         afterEvaluate {
             extensions.configure<com.android.build.gradle.LibraryExtension> {
-                compileSdk = 36
+                compileSdk = 37
             }
         }
     }
