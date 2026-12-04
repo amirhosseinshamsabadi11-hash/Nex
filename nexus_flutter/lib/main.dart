@@ -112,7 +112,7 @@ class _BootstrapPageState extends State<BootstrapPage> {
       String name;
       if (expectedKind == 'answer') {
         final sessionId = packet['sid'] as String?;
-        final existingChatId = sessionId == null ? null : ConversationPage._sessionChats[sessionId];
+        final existingChatId = sessionId == null ? null : _ConversationPageState._sessionChats[sessionId];
         if (existingChatId == null) {
           throw Exception('This answer belongs to an invite session that is not active on this device. Recreate the invite and request a new answer.');
         }
