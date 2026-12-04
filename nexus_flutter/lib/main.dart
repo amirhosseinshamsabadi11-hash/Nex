@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:app_links/app_links.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:share_plus/share_plus.dart';
@@ -69,7 +71,95 @@ class LocalStore {
 
 class BootstrapPage extends StatefulWidget { const BootstrapPage({super.key}); @override State<BootstrapPage> createState()=>_BootstrapPageState(); }
 class _BootstrapPageState extends State<BootstrapPage> {
-  @override Widget build(BuildContext context)=>FutureBuilder<String>(future:LocalStore.profile(),builder:(c,s){if(!s.hasData)return const Scaffold(body:Center(child:CircularProgressIndicator()));return ChatListPage();});
+  final AppLinks _appLinks = AppLinks();
+  StreamSubscription<Uri>? _linkSubscription;
+  bool _openingLink = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _linkSubscription = _appLinks.uriLinkStream.listen(
+      _handleIncomingUri,
+      onError: (Object error) => debugPrint('Nexus deep-link error: $error'),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        final initial = await _appLinks.getInitialLink();
+        if (initial != null) await _handleIncomingUri(initial);
+      } catch (e) {
+        debugPrint('Nexus initial-link error: $e');
+      }
+    });
+  }
+
+  Future<void> _handleIncomingUri(Uri uri) async {
+    if (_openingLink || !mounted) return;
+    if (uri.scheme != 'nexus' || !['invite', 'answer'].contains(uri.host)) return;
+    _openingLink = true;
+    try {
+      final encoded = uri.pathSegments.isEmpty ? '' : uri.pathSegments.first;
+      if (encoded.isEmpty) throw const FormatException('Empty Nexus link');
+      final bytes = base64Url.decode(base64Url.normalize(encoded));
+      Map<String, dynamic> packet;
+      try {
+        packet = jsonDecode(utf8.decode(gzip.decode(bytes))) as Map<String, dynamic>;
+      } catch (_) {
+        packet = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      }
+      final expectedKind = uri.host == 'invite' ? 'offer' : 'answer';
+      if (packet['kind'] != expectedKind) throw FormatException('This is not a Nexus ${uri.host}');
+      String chatId;
+      String name;
+      if (expectedKind == 'answer') {
+        final sessionId = packet['sid'] as String?;
+        final existingChatId = sessionId == null ? null : ConversationPage._sessionChats[sessionId];
+        if (existingChatId == null) {
+          throw Exception('This answer belongs to an invite session that is not active on this device. Recreate the invite and request a new answer.');
+        }
+        final chats = await LocalStore.chats();
+        final existing = chats.where((c) => c['id'] == existingChatId).toList();
+        if (existing.isEmpty) throw Exception('Original conversation was not found');
+        chatId = existingChatId;
+        name = existing.first['name'] as String;
+      } else {
+        final profile = packet['p'];
+        name = profile is Map && profile['n'] is String && (profile['n'] as String).trim().isNotEmpty
+            ? (profile['n'] as String).trim()
+            : 'Nexus contact';
+        chatId = 'link_${DateTime.now().microsecondsSinceEpoch}';
+        await LocalStore.addChat(chatId, name, invite: uri.toString());
+      }
+      if (!mounted) return;
+      await Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => ConversationPage(
+          chatId: chatId,
+          chatName: name,
+          initialConfig: 'nexus://v2/$encoded',
+        ),
+      ));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open Nexus link: $e')),
+      );
+    } finally {
+      _openingLink = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _linkSubscription?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<String>(
+    future: LocalStore.profile(),
+    builder: (c, s) {
+      if (!s.hasData) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      return const ChatListPage();
+    },
+  );
 }
 
 class ChatListPage extends StatefulWidget {
@@ -417,9 +507,10 @@ class _ChatListPageState extends State<ChatListPage> {
   }
 }
 
-class ConversationPage extends StatefulWidget {final String chatId,chatName;const ConversationPage({super.key,required this.chatId,required this.chatName});@override State<ConversationPage> createState()=>_ConversationPageState();}
+class ConversationPage extends StatefulWidget {final String chatId,chatName;final String? initialConfig;const ConversationPage({super.key,required this.chatId,required this.chatName,this.initialConfig});@override State<ConversationPage> createState()=>_ConversationPageState();}
 class _ConversationPageState extends State<ConversationPage>{
   static final Map<String, _ChatConnection> _connections = {};
+  static final Map<String, String> _sessionChats = {};
   RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;int _hostCandidates=0, _srflxCandidates=0, _relayCandidates=0, _otherCandidates=0;
   String _iceState='new', _gatheringState='new', _connectionState='new';
   static const Map<String, dynamic> _config = {
@@ -432,7 +523,7 @@ class _ConversationPageState extends State<ConversationPage>{
     'bundlePolicy': 'max-bundle',
     'rtcpMuxPolicy': 'require',
   };
- @override void initState(){super.initState(); final saved=_connections[widget.chatId]; if(saved!=null){_pc=saved.pc;_dc=saved.dc;if(_dc!=null)_attach(_dc!);_status='Connection retained';} _load();}
+ @override void initState(){super.initState(); if(widget.initialConfig!=null){_link.text=widget.initialConfig!; _status='Configuration loaded from Nexus link';} final saved=_connections[widget.chatId]; if(saved!=null){_pc=saved.pc;_dc=saved.dc;if(_dc!=null)_attach(_dc!);_status='Connection retained';} _load();}
  Future<void> _load()async{
   final rows=await LocalStore.messages(widget.chatId); final visible=<Map<String,Object?>>[]; final media=< _TransferMessage>[];
   for(final row in rows){ final body=row['body'] as String;
@@ -494,8 +585,11 @@ class _ConversationPageState extends State<ConversationPage>{
     if (_link.text.trim().isEmpty) throw Exception('Create or import a connection configuration first');
     final packet = _unpack(_link.text);
     final bytes = gzip.encode(utf8.encode(jsonEncode(packet)));
+    final profileName = await LocalStore.profile();
+    final safeName = profileName.trim().replaceAll(RegExp(r'[^A-Za-z0-9_-]+'), '_');
+    final kindName = packet['kind'] == 'offer' ? 'Invite' : 'Answer';
     final path = await FilePicker.platform.saveFile(
-      fileName: packet['kind'] == 'offer' ? 'Nexus-invite.nexus' : 'Nexus-answer.nexus',
+      fileName: 'Nexus-$kindName-${safeName.isEmpty ? 'User' : safeName}.nexus',
       bytes: Uint8List.fromList(bytes),
     );
     if (path != null) {
@@ -516,7 +610,9 @@ class _ConversationPageState extends State<ConversationPage>{
     _snack(packet['kind'] == 'offer' ? 'Invitation config loaded. Tap Accept invite.' : 'Answer config loaded. Tap Apply answer.');
   } catch (e) { _snack('Could not import config: $e'); }
  }
- Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();_link.text=_pack({'kind':'offer','sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});_statusSet('Invite ready. Share the .nexus file; ICE candidates are included.');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+ Future<void> _createOffer()async{setState(()=>_busy=true);try{await _peer();final d=await _pc!.createDataChannel('nexus-chat',RTCDataChannelInit()..ordered=true);_attach(d);final o=await _pc!.createOffer();await _pc!.setLocalDescription(o);await _waitIce();final l=await _pc!.getLocalDescription();final profile=await LocalStore.profileData();final sessionId = DateTime.now().microsecondsSinceEpoch.toString();
+_link.text=_pack({'kind':'offer','sid':sessionId,'sdp':l!.sdp,'type':l.type,'p':{'n':profile['name'],'a':profile['avatar']}});
+_sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .nexus file; ICE candidates are included.');}catch(e){_snack('Could not create invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _accept()async{try{final p=_unpack(_link.text);if(p['kind']!='offer')throw Exception('This is not an invite');
       final inviter=p['p'];
       if (inviter is Map) {
@@ -548,7 +644,7 @@ class _ConversationPageState extends State<ConversationPage>{
         );
         if (accepted != true) return;
       }
-      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sid':p['sid'],'sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied. Waiting for direct ICE connectivity...');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
@@ -609,6 +705,25 @@ class _ConversationPageState extends State<ConversationPage>{
  Future<void> _saveTransfer(_TransferMessage m)async{try{if(m.filePath!=null&&await File(m.filePath!).exists()){final bytes=await File(m.filePath!).readAsBytes();final path=await FilePicker.platform.saveFile(fileName:m.name,bytes:bytes);if(path!=null)_snack('File saved');return;}if(m.bytes==null)return;final path=await FilePicker.platform.saveFile(fileName:m.name,bytes:m.bytes);if(path!=null)_snack('File saved');}catch(e){_snack('Save failed: $e');}}
  Future<void> _playTop(_TransferMessage m)async{try{if(_activeAudio==m&&_topPlaying){await _topPlayer.pause();setState(()=>_topPlaying=false);return;}if(m.filePath==null||!await File(m.filePath!).exists())throw Exception('Audio file missing');await _topPlayer.stop();await _topPlayer.setSource(DeviceFileSource(m.filePath!));await _topPlayer.resume();setState(()=>_activeAudio=m);setState(()=>_topPlaying=true);_topPlayer.onPlayerComplete.listen((_){if(mounted)setState(()=>_topPlaying=false);});}catch(e){_snack('Audio playback failed: $e');}}
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{final quote=_replyTo;final packet=jsonEncode({'type':'nexus_text_v1','body':t,'replyBody':quote});_dc!.send(RTCDataChannelMessage(packet));await LocalStore.addMessage(widget.chatId,t,true,replyBody:quote);_input.clear();setState(()=>_replyTo=null);await _load();}catch(e){_snack('Send failed: $e');}}
+ String _deepLinkForCurrentConfig() {
+   final packet = _unpack(_link.text);
+   final kind = packet['kind'] == 'offer' ? 'invite' : 'answer';
+   final encoded = base64Url.encode(gzip.encode(utf8.encode(jsonEncode(packet)))).replaceAll('=', '');
+   return 'nexus://$kind/$encoded';
+ }
+ Future<void> _copyDeepLink() async {
+   try {
+     if (_link.text.trim().isEmpty) throw Exception('Create or import a configuration first');
+     await Clipboard.setData(ClipboardData(text: _deepLinkForCurrentConfig()));
+     _snack('Nexus app link copied');
+   } catch (e) { _snack('Could not create link: $e'); }
+ }
+ Future<void> _shareDeepLink() async {
+   try {
+     if (_link.text.trim().isEmpty) throw Exception('Create or import a configuration first');
+     await Share.share(_deepLinkForCurrentConfig(), subject: 'Nexus connection');
+   } catch (e) { _snack('Could not share link: $e'); }
+ }
  Future<void> _copy()async{await Clipboard.setData(ClipboardData(text:_link.text));_snack('Copied');}
  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
  Future<void> _close()async{_connections.remove(widget.chatId);try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;if(mounted)_statusSet('Not connected');}
@@ -699,6 +814,16 @@ Widget build(BuildContext context) {
                       onPressed: _importConfig,
                       icon: const Icon(Icons.file_open, size: 18),
                       label: const Text('Import .nexus'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _copyDeepLink,
+                      icon: const Icon(Icons.link, size: 18),
+                      label: const Text('Copy app link'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _shareDeepLink,
+                      icon: const Icon(Icons.share, size: 18),
+                      label: const Text('Share app link'),
                     ),
                     OutlinedButton.icon(
                       onPressed: _exportConfig,
