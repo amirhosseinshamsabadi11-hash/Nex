@@ -584,14 +584,56 @@ class _ConversationPageState extends State<ConversationPage>{
     'rtcpMuxPolicy': 'require',
   };
  @override void initState(){super.initState(); if(widget.initialConfig!=null){_link.text=widget.initialConfig!; _status='Configuration loaded from Nexus link';} final saved=_connections[widget.chatId]; if(saved!=null){_pc=saved.pc;_dc=saved.dc;if(_dc!=null)_attach(_dc!);_status='Connection retained';} _load();}
+ Future<void> _restoreTransferQueue() async {
+  try {
+    final rows=await LocalStore.transfers(widget.chatId);
+    for(final r in rows){
+      final item=_TransferMessage(r['name'] as String,r['size'] as int,(r['mine'] as int)==1)
+        ..id=r['id'] as String
+        ..sourcePath=r['sourcePath'] as String?
+        ..filePath=r['tempPath'] as String?
+        ..sentBytes=r['receivedBytes'] as int
+        ..progress=(r['size'] as int)>0 ? ((r['receivedBytes'] as int)/(r['size'] as int)).clamp(0.0,1.0).toDouble() : 0
+        ..queued=true;
+      if(r['status']=='complete')item.complete=true;
+      _transfers.add(item);
+    }
+    if(mounted)setState((){});
+  }catch(e){debugPrint('Transfer queue restore failed: $e');}
+ }
+ Future<void> _persistTransfer(_TransferMessage item,{String status='queued',int received=0,int totalChunks=0}) async {
+  if(item.id==null)return;
+  await LocalStore.saveTransfer({
+    'id':item.id,'chatId':widget.chatId,'name':item.name,'size':item.size,
+    'mine':item.mine?1:0,'sourcePath':item.sourcePath,'tempPath':item.filePath,
+    'receivedBytes':received,'totalChunks':totalChunks,'status':status,
+    'updated':DateTime.now().millisecondsSinceEpoch,
+  });
+ }
  Future<void> _load()async{
   final rows=await LocalStore.messages(widget.chatId); final visible=<Map<String,Object?>>[]; final media=< _TransferMessage>[];
   for(final row in rows){ final body=row['body'] as String;
-   if(body.startsWith('NEXUS_FILE_RECORD:')){try{final d=jsonDecode(body.substring(18)) as Map<String,dynamic>;final f=_TransferMessage(d['name'] as String,d['size'] as int,(row['mine'] as int)==1)..complete=true..filePath=d['path'] as String?;final path=f.filePath;if(path!=null&&await File(path).exists()){f.bytes=await File(path).readAsBytes();media.add(f);}else{visible.add({...row,'body':'[File missing locally] ${f.name}'});} }catch(_){visible.add(row);} }
+   if(body.startsWith('NEXUS_FILE_RECORD:')){try{final d=jsonDecode(body.substring(18)) as Map<String,dynamic>;final f=_TransferMessage(d['name'] as String,d['size'] as int,(row['mine'] as int)==1)..complete=true..filePath=d['path'] as String?;final path=f.filePath;if(path!=null&&await File(path).exists()){media.add(f);}else{visible.add({...row,'body':'[File missing locally] ${f.name}'});} }catch(_){visible.add(row);} }
    else {visible.add(row);}
   }
+  final queued=< _TransferMessage>[];
+  try {
+    final transferRows=await LocalStore.transfers(widget.chatId);
+    for(final r in transferRows){
+      if(r['status']=='complete')continue;
+      final item=_TransferMessage(r['name'] as String,r['size'] as int,(r['mine'] as int)==1)
+        ..id=r['id'] as String
+        ..sourcePath=r['sourcePath'] as String?
+        ..filePath=r['tempPath'] as String?
+        ..sentBytes=r['receivedBytes'] as int
+        ..progress=(r['size'] as int)>0 ? ((r['receivedBytes'] as int)/(r['size'] as int)).clamp(0.0,1.0).toDouble() : 0
+        ..queued=true
+        ..requested=(r['mine'] as int)==0;
+      queued.add(item);
+    }
+  } catch(e){debugPrint('Could not restore transfer queue: $e');}
   _messages=visible; _transfers
-    ..clear()..addAll(media);
+    ..clear()..addAll(media)..addAll(queued);
   if(mounted)setState((){});
  }
  Future<String> _persistMedia(String name, Uint8List bytes) async {final root=await getApplicationDocumentsDirectory();final dir=Directory('${root.path}/nexus_media/${widget.chatId}');await dir.create(recursive:true);final safe=name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'),'_');final path='${dir.path}/${DateTime.now().microsecondsSinceEpoch}_$safe';await File(path).writeAsBytes(bytes,flush:true);return path;}
@@ -625,7 +667,7 @@ class _ConversationPageState extends State<ConversationPage>{
   d.onDataChannelState=(s)=>_statusSet('Data channel: ${s.name}');
   d.onMessage=(m)async{
     if(m.isBinary)return;
-    if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;}
+    if(m.text.startsWith('NEXUS_MEDIA:')){await _receiveChunk(m.text.substring(12));return;}
     if(m.text.startsWith('NEXUS_FILE_OFFER:')){
       try {
         final p=jsonDecode(m.text.substring('NEXUS_FILE_OFFER:'.length)) as Map<String,dynamic>;
@@ -668,7 +710,7 @@ class _ConversationPageState extends State<ConversationPage>{
     if(m.text.startsWith('NEXUS_FILE_REQUEST:')){
       try {
         final p=jsonDecode(m.text.substring('NEXUS_FILE_REQUEST:'.length)) as Map<String,dynamic>;
-        await _sendOfferedFile(p['id'] as String);
+        await _sendOfferedFile(p['id'] as String,fromChunk:(p['fromChunk'] as int?)??0);
       } catch(e){_snack('Could not start requested download: $e');}
       return;
     }
@@ -784,21 +826,22 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
         );
         if (accepted != true) return;
       }
-      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sid':p['sid'],'sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));if(p['call']=='audio'){_localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}setState(()=>_callActive=true);}final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sid':p['sid'],'sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied. Waiting for direct ICE connectivity...');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
   try {
-    final result=await FilePicker.platform.pickFiles(withData:true);
+    final result=await FilePicker.platform.pickFiles(withData:false);
     if(result==null||result.files.isEmpty)return;
     final f=result.files.single;
-    final bytes=f.bytes;
-    if(bytes==null)throw Exception('Could not read file bytes');
+    final path=f.path;
+    if(path==null)throw Exception('Selected file path is unavailable');
+    final file=File(path); final size=await file.length();
     final id=DateTime.now().microsecondsSinceEpoch.toString();
-    _pendingOutgoing[id]=Uint8List.fromList(bytes);
-    final item=_TransferMessage(f.name,bytes.length,true)..id=id;
+    final item=_TransferMessage(f.name,size,true)..id=id..sourcePath=path..queued=true;
     setState(()=>_transfers.add(item));
-    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_OFFER:${jsonEncode({'id':id,'name':f.name,'size':bytes.length})}'));
+    await _persistTransfer(item,status:'offered');
+    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_OFFER:${jsonEncode({'id':id,'name':f.name,'size':size})}'));
     _snack('File offer sent. The receiver must tap download.');
   }catch(e){_snack('File send failed: $e');}
  }
@@ -807,7 +850,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   if(item.id==null)return;
   try {
     item.requested=true;
-    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_REQUEST:${jsonEncode({'id':item.id})}'));
+    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_REQUEST:${jsonEncode({'id':item.id,'fromChunk':item.sentBytes~/9000})}'));
     if(mounted)setState((){});
   } catch(e){item.requested=false;_snack('Download request failed: $e');}
  }
@@ -816,6 +859,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   if(action=='pause')item.paused=true;
   if(action=='resume')item.paused=false;
   if(action=='cancel')item.cancelled=true;
+  await _persistTransfer(item,status:action);
   try {
     if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen){
       _dc!.send(RTCDataChannelMessage('NEXUS_TRANSFER_CONTROL:${jsonEncode({'id':item.id,'action':action})}'));
@@ -826,69 +870,85 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     _dc?.send(RTCDataChannelMessage('NEXUS_FILE_REQUEST:${jsonEncode({'id':item.id})}'));
   }
  }
- Future<void> _sendOfferedFile(String id) async {
-  final bytes=_pendingOutgoing[id];
+ Future<void> _sendOfferedFile(String id,{int fromChunk=0}) async {
   final item=_transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null);
-  if(bytes==null||item==null)throw Exception('Original file is no longer available; select it again');
-  final encoded=base64Encode(bytes);
-  final total=(encoded.length/_chunkChars).ceil();
-  item.progress=0; item.startedAt=DateTime.now(); item.sentBytes=0; item.cancelled=false; item.paused=false;
-  if(mounted)setState((){});
-  for(var i=0;i<total;i++){
-    while(item.paused && !item.cancelled){await Future<void>.delayed(const Duration(milliseconds:250));}
-    if(item.cancelled){_snack('Transfer cancelled');return;}
-    if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen)throw Exception('Connection lost during transfer');
-    final a=i*_chunkChars; final b=(a+_chunkChars<encoded.length)?a+_chunkChars:encoded.length;
-    final packet=jsonEncode({'id':id,'name':item.name,'size':bytes.length,'index':i,'total':total,'data':encoded.substring(a,b)});
-    _dc!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
-    item.progress=(i+1)/total;
-    item.sentBytes=((i+1)*bytes.length/total).round();
-    final elapsed=DateTime.now().difference(item.startedAt!).inMilliseconds/1000;
-    if(elapsed>0)item.speedBps=item.sentBytes/elapsed;
-    if(mounted)setState((){});
-    await Future<void>.delayed(const Duration(milliseconds:8));
-  }
-  item.bytes=Uint8List.fromList(bytes);
-  item.complete=true;
-  item.filePath=await _persistMedia(item.name,item.bytes!);
-  _pendingOutgoing.remove(id);
-  if(mounted)setState((){});
-  await _saveMediaRecord(item,item.filePath!);
- }
- void _receiveChunk(String raw){
-  try{
-    final p=jsonDecode(raw) as Map<String,dynamic>; final id=p['id'] as String; final total=p['total'] as int; final index=p['index'] as int;
-    if(total<1||index<0||index>=total)return;
-    final t=_incoming.putIfAbsent(id,(){
-      final incoming = _IncomingTransfer(p['name'] as String,p['size'] as int,total);
-      final visible = _transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null)
-          ?? (_TransferMessage(incoming.name,incoming.size,false)..id=id..progress=0);
-      if(!_transfers.contains(visible))_transfers.add(visible);
-      incoming.visibleItem = visible;
-      return incoming;
-    });
-    if (t.parts.containsKey(index)) return;
-    t.parts[index]=p['data'] as String;
-    t.progress=t.parts.length/total;
-    final visible = t.visibleItem;
-    if (visible != null) {
-      visible.progress = t.progress;
-      if (mounted) setState(() {});
+  if(item==null||item.sourcePath==null)throw Exception('Source file path is unavailable');
+  final file=File(item.sourcePath!);
+  if(!await file.exists())throw Exception('Original file is no longer available');
+  const chunkBytes=9000;
+  final total=(item.size/chunkBytes).ceil();
+  item.startedAt??=DateTime.now(); item.cancelled=false; item.paused=false;
+  await _persistTransfer(item,status:'sending',totalChunks:total);
+  final raf=await file.open();
+  try {
+    for(var i=fromChunk;i<total;i++){
+      while(item.paused&&!item.cancelled){await Future<void>.delayed(const Duration(milliseconds:200));}
+      if(item.cancelled){await _persistTransfer(item,status:'cancelled',totalChunks:total);return;}
+      if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen)throw Exception('Connection lost during transfer');
+      final offset=i*chunkBytes;
+      await raf.setPosition(offset);
+      final chunk=await raf.read((item.size-offset)>chunkBytes?chunkBytes:(item.size-offset));
+      final packet=jsonEncode({'id':id,'name':item.name,'size':item.size,'index':i,'total':total,'data':base64Encode(chunk)});
+      _dc!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
+      item.progress=(i+1)/total;
+      item.sentBytes=(offset+chunk.length);
+      final elapsed=DateTime.now().difference(item.startedAt!).inMilliseconds/1000;
+      if(elapsed>0)item.speedBps=item.sentBytes/elapsed;
+      await _persistTransfer(item,status:'sending',received:item.sentBytes,totalChunks:total);
+      if(mounted)setState((){});
+      await Future<void>.delayed(const Duration(milliseconds:10));
     }
-    if(t.parts.length==total){
-      final bytes=Uint8List.fromList(base64Decode(List.generate(total,(i)=>t.parts[i]??'').join()));
-      final item=visible ?? _TransferMessage(t.name,t.size,false);
-      item
-        ..bytes=bytes
-        ..complete=true
-        ..requested=true
-        ..progress=1;
-      _incoming.remove(id);
-      _persistMedia(t.name,bytes).then((path)async{
-        item.filePath=path;
-        await _saveMediaRecord(item,path);
-        if(mounted) setState(() {});
-      });
+    item.complete=true;item.progress=1;item.filePath=item.sourcePath;
+    await _persistTransfer(item,status:'complete',received:item.size,totalChunks:total);
+    if(mounted)setState((){});
+    await _saveMediaRecord(item,item.filePath!);
+  } finally {await raf.close();}
+ }
+ Future<void> _receiveChunk(String raw) async {
+  try{
+    final p=jsonDecode(raw) as Map<String,dynamic>;
+    final id=p['id'] as String; final total=p['total'] as int; final index=p['index'] as int;
+    final name=p['name'] as String; final size=p['size'] as int;
+    if(total<1||index<0||index>=total||size<0||size>2*1024*1024*1024)return;
+    const chunkBytes=9000;
+    var incoming=_incoming[id];
+    if(incoming==null){
+      final dir=await getApplicationSupportDirectory(); final transferDir=Directory('${dir.path}/nexus_incomplete/${widget.chatId}');
+      await transferDir.create(recursive:true);
+      final path='${transferDir.path}/$id.part';
+      final file=File(path);if(!await file.exists())await file.create(recursive:true);
+      final persisted=await LocalStore.transfers(widget.chatId);
+      final old=persisted.where((r)=>r['id']==id).toList();
+      final already=old.isEmpty?0:(old.first['receivedBytes'] as int? ?? 0);
+      incoming=_IncomingTransfer(name,size,total,path)..received=already;_incoming[id]=incoming;
+      final visible=_transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null)
+        ?? (_TransferMessage(name,size,false)..id=id..filePath=path..requested=true);
+      visible.filePath=path;visible.requested=true;visible.sentBytes=incoming.received;
+      if(!_transfers.contains(visible))_transfers.add(visible);
+      incoming.visibleItem=visible;
+      await _persistTransfer(visible,status:'receiving',received:0,totalChunks:total);
+    }
+    final chunk=base64Decode(p['data'] as String);
+    final raf=await File(incoming.path).open(mode:FileMode.append);
+    try {await raf.writeFrom(chunk);await raf.flush();} finally {await raf.close();}
+    incoming.received+=chunk.length;
+    final item=incoming.visibleItem!;
+    item.progress=((index+1)/total).clamp(0.0,1.0).toDouble();
+    item.sentBytes=(index+1)*chunkBytes>size?size:(index+1)*chunkBytes;
+    await _persistTransfer(item,status:'receiving',received:item.sentBytes,totalChunks:total);
+    if(index==total-1){
+      final completed=File(incoming.path);
+      if(await completed.length()>=size){
+        final root=await getApplicationDocumentsDirectory();final targetDir=Directory('${root.path}/nexus_media/${widget.chatId}');
+        await targetDir.create(recursive:true);
+        final safe=name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'),'_');
+        final target='${targetDir.path}/${DateTime.now().microsecondsSinceEpoch}_$safe';
+        final saved=await completed.rename(target);
+        item.filePath=saved.path;item.complete=true;item.progress=1;
+        await _persistTransfer(item,status:'complete',received:size,totalChunks:total);
+        await _saveMediaRecord(item,saved.path);
+        _incoming.remove(id);
+      }
     }
     if(mounted)setState((){});
   }catch(e){debugPrint('Bad file chunk: $e');}
@@ -936,6 +996,27 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     _snack('Audio playback failed: $e');
   }
  }
+ Future<void> _forwardInsideNexus(String body) async {
+  final chats=await LocalStore.chats();
+  if(!mounted||chats.isEmpty){_snack('No destination chats');return;}
+  final selected=await showModalBottomSheet<String>(context:context,backgroundColor:const Color(0xff17212b),
+    builder:(ctx)=>SafeArea(child:ListView(shrinkWrap:true,children:[
+      const ListTile(title:Text('Forward to chat')),
+      ...chats.where((c)=>c['id']!=widget.chatId).map((c)=>ListTile(
+        leading:const CircleAvatar(child:Icon(Icons.forum_outlined)),
+        title:Text(c['name'] as String),
+        onTap:()=>Navigator.pop(ctx,c['id'] as String),
+      )),
+    ])));
+  if(selected==null)return;
+  final forwarded='Forwarded: $body';
+  await LocalStore.addMessage(selected,forwarded,true);
+  final conn=_connections[selected];
+  if(conn?.dc?.state==RTCDataChannelState.RTCDataChannelOpen){
+    conn!.dc!.send(RTCDataChannelMessage(jsonEncode({'type':'nexus_text_v1','body':forwarded,'replyBody':null})));
+  }
+  _snack('Forwarded to selected chat');
+ }
  Future<void> _showMessageActions(Map<String,Object?> message) async {
   final body=message['body'] as String? ?? '';
   final id=message['id'] as int?;
@@ -954,7 +1035,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   if (!mounted || action == null) return;
   if (action == 'reply') setState(() => _replyTo = body);
   if (action == 'copy') { await Clipboard.setData(ClipboardData(text: body)); _snack('Message copied'); }
-  if (action == 'share') await Share.share(body);
+  if (action == 'share') await _forwardInsideNexus(body);
   if(id==null)return;
   if(action=='edit' && mine){
     final c=TextEditingController(text:body);
@@ -981,6 +1062,52 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     }
   }
  }
+ Future<void> _toggleVoiceRecording() async {
+  try {
+    if(!_recordingVoice){
+      if(!await _recorder.hasPermission()){_snack('Microphone permission denied');return;}
+      final dir=await getTemporaryDirectory();
+      final path='${dir.path}/nexus-voice-${DateTime.now().microsecondsSinceEpoch}.m4a';
+      await _recorder.start(const RecordConfig(encoder:AudioEncoder.aacLc,bitRate:64000,sampleRate:24000),path:path);
+      setState((){_recordingVoice=true;_recordingStarted=DateTime.now();});
+      return;
+    }
+    final path=await _recorder.stop();
+    setState(()=>_recordingVoice=false);
+    if(path==null)return;
+    final file=File(path);final size=await file.length();
+    if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending voice message');return;}
+    final id=DateTime.now().microsecondsSinceEpoch.toString();
+    final name='voice_$id.m4a';
+    final item=_TransferMessage(name,size,true)..id=id..sourcePath=path..queued=true;
+    _transfers.add(item);await _persistTransfer(item,status:'offered');
+    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_OFFER:${jsonEncode({'id':id,'name':name,'size':size})}'));
+    await LocalStore.addMessage(widget.chatId,'[Voice message offered] $name',true);
+    await _load();
+  }catch(e){_recordingVoice=false;if(mounted)setState((){});_snack('Voice recording failed: $e');}
+ }
+ Future<void> _startAudioCall() async {
+  try {
+    if(_pc==null)await _peer();
+    _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
+    for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}
+    final offer=await _pc!.createOffer();
+    await _pc!.setLocalDescription(offer);await _waitIce();
+    final local=await _pc!.getLocalDescription();
+    _link.text=_pack({'kind':'offer','sid':DateTime.now().microsecondsSinceEpoch.toString(),'sdp':local!.sdp,'type':local.type,'call':'audio'});
+    setState(()=>_callActive=true);
+    _snack('Audio call offer created. Share the Nexus connection config with the peer.');
+  }catch(e){_snack('Could not start audio call: $e');}
+ }
+ Future<void> _toggleCallMute() async {
+  _callMuted=!_callMuted;
+  for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=!_callMuted;}
+  if(mounted)setState((){});
+ }
+ Future<void> _endAudioCall() async {
+  try{for(final t in _localAudioStream?.getTracks()??<MediaStreamTrack>[]){await t.stop();}await _localAudioStream?.dispose();}catch(_){}
+  _localAudioStream=null;setState(()=>_callActive=false);
+ }
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{final quote=_replyTo;final packet=jsonEncode({'type':'nexus_text_v1','body':t,'replyBody':quote});_dc!.send(RTCDataChannelMessage(packet));await LocalStore.addMessage(widget.chatId,t,true,replyBody:quote);_input.clear();setState(()=>_replyTo=null);await _load();}catch(e){_snack('Send failed: $e');}}
  String _deepLinkForCurrentConfig() {
    final packet = _unpack(_link.text);
@@ -1004,7 +1131,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
  Future<void> _copy()async{await Clipboard.setData(ClipboardData(text:_link.text));_snack('Copied');}
  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
  Future<void> _close()async{_connections.remove(widget.chatId);try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;if(mounted)_statusSet('Not connected');}
- @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_topPlayer.dispose();super.dispose();}
+ @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_topPlayer.dispose();_recorder.dispose();for(final t in _localAudioStream?.getTracks()??<MediaStreamTrack>[]){t.stop();}_localAudioStream?.dispose();super.dispose();}
  @override
 Widget build(BuildContext context) {
   const bg = Color(0xff0e1621);
@@ -1234,6 +1361,20 @@ Widget build(BuildContext context) {
               ),
             ),
           ),
+        if (_callActive)
+          Material(
+            color: const Color(0xff203447),
+            child: ListTile(
+              dense: true,
+              leading: const Icon(Icons.call_rounded, color: Color(0xff4dd599)),
+              title: const Text('Audio call session'),
+              subtitle: const Text('Exchange the Nexus offer/answer to connect audio'),
+              trailing: Row(mainAxisSize:MainAxisSize.min,children:[
+                IconButton(icon:Icon(_callMuted?Icons.mic_off_rounded:Icons.mic_rounded),onPressed:_toggleCallMute),
+                IconButton(icon: const Icon(Icons.call_end_rounded,color: Colors.redAccent),onPressed:_endAudioCall),
+              ]),
+            ),
+          ),
         if (_activeAudio != null)
           Material(
             color: const Color(0xff203447),
@@ -1397,7 +1538,7 @@ Widget build(BuildContext context) {
                                     const SizedBox(height: 3),
                                     Text(
                                       m.complete ? '${(m.size / 1024).toStringAsFixed(1)} KB'
-                                          : (!m.mine && !m.requested ? 'File available · tap download' : '${m.paused ? 'Paused' : 'Transferring ${(m.progress * 100).toStringAsFixed(0)}%'}${m.speedBps>0 ? ' · ${(m.speedBps/1024).toStringAsFixed(1)} KB/s' : ''}'),
+                                          : (!m.mine && !m.requested ? 'File available · tap download' : '${m.complete ? 'Complete' : m.paused ? 'Paused' : m.queued && !m.requested && !m.mine ? 'Waiting for download' : 'Transferring ${(m.progress * 100).toStringAsFixed(0)}%'}${m.speedBps>0 ? ' · ${(m.speedBps/1024).toStringAsFixed(1)} KB/s · ETA ${((m.size-m.sentBytes)/m.speedBps).ceil()}s' : ''}'),
                                       style: const TextStyle(fontSize: 11, color: Colors.white60),
                                     ),
                                     if (!m.complete && (m.mine || m.requested)) ...[
@@ -1490,6 +1631,18 @@ Widget build(BuildContext context) {
                   tooltip: 'Attach file',
                   onPressed: _pickFile,
                   icon: const Icon(Icons.attach_file_rounded, color: Colors.white70),
+                ),
+                IconButton(
+                  tooltip: _recordingVoice ? 'Stop and send voice message' : 'Record voice message',
+                  onPressed: _toggleVoiceRecording,
+                  color: _recordingVoice ? Colors.redAccent : Colors.white70,
+                  icon: Icon(_recordingVoice ? Icons.stop_circle_rounded : Icons.mic_none_rounded),
+                ),
+                IconButton(
+                  tooltip: _callActive ? 'End audio call' : 'Create audio call offer',
+                  onPressed: _callActive ? _endAudioCall : _startAudioCall,
+                  color: _callActive ? Colors.redAccent : Colors.white70,
+                  icon: Icon(_callActive ? Icons.call_end_rounded : Icons.call_rounded),
                 ),
                 Expanded(
                   child: Container(
