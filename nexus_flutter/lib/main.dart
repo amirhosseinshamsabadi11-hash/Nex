@@ -33,14 +33,18 @@ class LocalStore {
   static Future<Database> get db async {
     if (_db != null) return _db!;
     final path = '${await getDatabasesPath()}/nexus_local.db';
-    _db = await openDatabase(path, version: 3, onCreate: (d, v) async {
+    _db = await openDatabase(path, version: 4, onCreate: (d, v) async {
       await d.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY, name TEXT NOT NULL, avatar TEXT)');
       await d.execute('CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, invite TEXT)');
-      await d.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chatId TEXT NOT NULL, body TEXT NOT NULL, mine INTEGER NOT NULL, created INTEGER NOT NULL, replyBody TEXT)');
+      await d.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chatId TEXT NOT NULL, body TEXT NOT NULL, mine INTEGER NOT NULL, created INTEGER NOT NULL, replyBody TEXT, edited INTEGER NOT NULL DEFAULT 0, reaction TEXT)');
       await d.insert('profile', {'id': 1, 'name': 'Nexus User', 'avatar': null});
     }, onUpgrade: (d, oldVersion, newVersion) async {
       if (oldVersion < 2) await d.execute('ALTER TABLE messages ADD COLUMN replyBody TEXT');
       if (oldVersion < 3) await d.execute('ALTER TABLE profile ADD COLUMN avatar TEXT');
+      if (oldVersion < 4) {
+        await d.execute('ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
+        await d.execute('ALTER TABLE messages ADD COLUMN reaction TEXT');
+      }
     });
     return _db!;
   }
@@ -51,7 +55,10 @@ class LocalStore {
   static Future<void> addChat(String id, String name, {String? invite}) async => (await db).insert('chats', {'id':id,'name':name,'created':DateTime.now().millisecondsSinceEpoch,'invite':invite}, conflictAlgorithm: ConflictAlgorithm.replace);
   static Future<void> renameChat(String id,String name) async => (await db).update('chats', {'name':name},where:'id=?',whereArgs:[id]);
   static Future<List<Map<String,Object?>>> messages(String id) async => (await db).query('messages',where:'chatId=?',whereArgs:[id],orderBy:'created');
-  static Future<void> addMessage(String chatId,String body,bool mine,{String? replyBody}) async => (await db).insert('messages', {'chatId':chatId,'body':body,'mine':mine?1:0,'created':DateTime.now().millisecondsSinceEpoch,'replyBody':replyBody});
+  static Future<int> addMessage(String chatId,String body,bool mine,{String? replyBody}) async => (await db).insert('messages', {'chatId':chatId,'body':body,'mine':mine?1:0,'created':DateTime.now().millisecondsSinceEpoch,'replyBody':replyBody,'edited':0,'reaction':null});
+  static Future<void> editMessage(int id,String body) async => (await db).update('messages',{'body':body,'edited':1},where:'id=?',whereArgs:[id]);
+  static Future<void> deleteMessage(int id) async => (await db).delete('messages',where:'id=?',whereArgs:[id]);
+  static Future<void> reactMessage(int id,String? reaction) async => (await db).update('messages',{'reaction':reaction},where:'id=?',whereArgs:[id]);
   static Future<Map<String,dynamic>> export() async {
     final d=await db;
     return {'format':'nexus-local-backup-v1','profile':await profileData(),'chats':await d.query('chats'),'messages':await d.query('messages')};
@@ -564,7 +571,7 @@ class ConversationPage extends StatefulWidget {final String chatId,chatName;fina
 class _ConversationPageState extends State<ConversationPage>{
   static final Map<String, _ChatConnection> _connections = {};
   static final Map<String, String> _sessionChats = {};
-  RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();final _messageSearch=TextEditingController();bool _searchingMessages=false;String _messageQuery='';List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;int _hostCandidates=0, _srflxCandidates=0, _relayCandidates=0, _otherCandidates=0;
+  RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final Map<String,Uint8List> _pendingOutgoing={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();final _messageSearch=TextEditingController();bool _searchingMessages=false;String _messageQuery='';List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;int _hostCandidates=0, _srflxCandidates=0, _relayCandidates=0, _otherCandidates=0;
   String _iceState='new', _gatheringState='new', _connectionState='new';
   static const Map<String, dynamic> _config = {
     'iceServers': [
@@ -612,7 +619,64 @@ class _ConversationPageState extends State<ConversationPage>{
    _pc!.onIceCandidate=(candidate){if(candidate!=null)_recordCandidate(candidate);};
    _pc!.onDataChannel=(d)=>_attach(d);
  }
- void _attach(RTCDataChannel d){_dc=d; final pc=_pc; if(pc!=null)_connections[widget.chatId]=_ChatConnection(pc,d);d.onDataChannelState=(s)=>_statusSet('Data channel: ${s.name}');d.onMessage=(m)async{if(m.isBinary)return; if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;} String body=m.text; String? replyBody; try{final packet=jsonDecode(m.text);if(packet is Map && packet['type']=='nexus_text_v1'){body=packet['body'] as String? ?? '';replyBody=packet['replyBody'] as String?;}}catch(_){} await LocalStore.addMessage(widget.chatId,body,false,replyBody:replyBody);await _load();};}
+ void _attach(RTCDataChannel d){
+  _dc=d; final pc=_pc;
+  if(pc!=null)_connections[widget.chatId]=_ChatConnection(pc,d);
+  d.onDataChannelState=(s)=>_statusSet('Data channel: ${s.name}');
+  d.onMessage=(m)async{
+    if(m.isBinary)return;
+    if(m.text.startsWith('NEXUS_MEDIA:')){_receiveChunk(m.text.substring(12));return;}
+    if(m.text.startsWith('NEXUS_FILE_OFFER:')){
+      try {
+        final p=jsonDecode(m.text.substring('NEXUS_FILE_OFFER:'.length)) as Map<String,dynamic>;
+        final id=p['id'] as String;
+        if(!_transfers.any((x)=>x.id==id)){
+          final item=_TransferMessage(p['name'] as String,p['size'] as int,false)..id=id;
+          _transfers.add(item);
+          if(mounted)setState((){});
+        }
+      } catch(e){debugPrint('Invalid file offer: $e');}
+      return;
+    }
+    if(m.text.startsWith('NEXUS_TRANSFER_CONTROL:')){
+      try {
+        final p=jsonDecode(m.text.substring('NEXUS_TRANSFER_CONTROL:'.length)) as Map<String,dynamic>;
+        final id=p['id'] as String;
+        final matches=_transfers.where((x)=>x.id==id); final item=matches.isEmpty?null:matches.first;
+        if(item!=null){
+          final action=p['action'];
+          if(action=='pause')item.paused=true;
+          if(action=='resume')item.paused=false;
+          if(action=='cancel')item.cancelled=true;
+          if(mounted)setState((){});
+        }
+      }catch(e){debugPrint('Invalid transfer control: $e');}
+      return;
+    }
+    if(m.text.startsWith('NEXUS_MESSAGE_EDIT:') || m.text.startsWith('NEXUS_MESSAGE_DELETE:') || m.text.startsWith('NEXUS_MESSAGE_REACTION:')){
+      try {
+        final cut=m.text.indexOf(':');
+        final p=jsonDecode(m.text.substring(cut+1)) as Map<String,dynamic>;
+        final id=p['id'] as int;
+        if(m.text.startsWith('NEXUS_MESSAGE_EDIT:')) await LocalStore.editMessage(id,p['body'] as String);
+        else if(m.text.startsWith('NEXUS_MESSAGE_DELETE:')) await LocalStore.deleteMessage(id);
+        else await LocalStore.reactMessage(id,p['reaction'] as String?);
+        await _load();
+      }catch(e){debugPrint('Message sync action failed: $e');}
+      return;
+    }
+    if(m.text.startsWith('NEXUS_FILE_REQUEST:')){
+      try {
+        final p=jsonDecode(m.text.substring('NEXUS_FILE_REQUEST:'.length)) as Map<String,dynamic>;
+        await _sendOfferedFile(p['id'] as String);
+      } catch(e){_snack('Could not start requested download: $e');}
+      return;
+    }
+    String body=m.text; String? replyBody;
+    try{final packet=jsonDecode(m.text);if(packet is Map && packet['type']=='nexus_text_v1'){body=packet['body'] as String? ?? '';replyBody=packet['replyBody'] as String?;}}catch(_){}
+    await LocalStore.addMessage(widget.chatId,body,false,replyBody:replyBody);await _load();
+  };
+}
  Future<void> _waitIce()async{
    // SDP exchanged in the .nexus file carries the gathered ICE candidates.
    // This is the non-trickle ICE flow used by the current manual signaling.
@@ -727,22 +791,69 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   try {
     final result=await FilePicker.platform.pickFiles(withData:true);
     if(result==null||result.files.isEmpty)return;
-    final f=result.files.single; final bytes=f.bytes;
+    final f=result.files.single;
+    final bytes=f.bytes;
     if(bytes==null)throw Exception('Could not read file bytes');
     final id=DateTime.now().microsecondsSinceEpoch.toString();
-    final encoded=base64Encode(bytes); final total=(encoded.length/_chunkChars).ceil();
-    final item=_TransferMessage(f.name,bytes.length,true);
+    _pendingOutgoing[id]=Uint8List.fromList(bytes);
+    final item=_TransferMessage(f.name,bytes.length,true)..id=id;
     setState(()=>_transfers.add(item));
-    for(var i=0;i<total;i++){
-      final a=i*_chunkChars; final b=(a+_chunkChars<encoded.length)?a+_chunkChars:encoded.length;
-      final packet=jsonEncode({'id':id,'name':f.name,'size':bytes.length,'index':i,'total':total,'data':encoded.substring(a,b)});
-      _dc!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
-      item.progress=(i+1)/total; if(mounted)setState((){});
-      await Future<void>.delayed(const Duration(milliseconds:8));
-    }
-    item.bytes=Uint8List.fromList(bytes); item.complete=true; item.filePath=await _persistMedia(f.name,item.bytes!); if(mounted)setState((){});
-    await _saveMediaRecord(item,item.filePath!); await _load();
+    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_OFFER:${jsonEncode({'id':id,'name':f.name,'size':bytes.length})}'));
+    _snack('File offer sent. The receiver must tap download.');
   }catch(e){_snack('File send failed: $e');}
+ }
+ Future<void> _requestFile(_TransferMessage item) async {
+  if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before downloading');return;}
+  if(item.id==null)return;
+  try {
+    item.requested=true;
+    _dc!.send(RTCDataChannelMessage('NEXUS_FILE_REQUEST:${jsonEncode({'id':item.id})}'));
+    if(mounted)setState((){});
+  } catch(e){item.requested=false;_snack('Download request failed: $e');}
+ }
+ Future<void> _controlTransfer(_TransferMessage item,String action) async {
+  if(item.id==null)return;
+  if(action=='pause')item.paused=true;
+  if(action=='resume')item.paused=false;
+  if(action=='cancel')item.cancelled=true;
+  try {
+    if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen){
+      _dc!.send(RTCDataChannelMessage('NEXUS_TRANSFER_CONTROL:${jsonEncode({'id':item.id,'action':action})}'));
+    }
+  }catch(_){}
+  if(mounted)setState((){});
+  if(action=='resume' && !item.mine && item.requested) {
+    _dc?.send(RTCDataChannelMessage('NEXUS_FILE_REQUEST:${jsonEncode({'id':item.id})}'));
+  }
+ }
+ Future<void> _sendOfferedFile(String id) async {
+  final bytes=_pendingOutgoing[id];
+  final item=_transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null);
+  if(bytes==null||item==null)throw Exception('Original file is no longer available; select it again');
+  final encoded=base64Encode(bytes);
+  final total=(encoded.length/_chunkChars).ceil();
+  item.progress=0; item.startedAt=DateTime.now(); item.sentBytes=0; item.cancelled=false; item.paused=false;
+  if(mounted)setState((){});
+  for(var i=0;i<total;i++){
+    while(item.paused && !item.cancelled){await Future<void>.delayed(const Duration(milliseconds:250));}
+    if(item.cancelled){_snack('Transfer cancelled');return;}
+    if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen)throw Exception('Connection lost during transfer');
+    final a=i*_chunkChars; final b=(a+_chunkChars<encoded.length)?a+_chunkChars:encoded.length;
+    final packet=jsonEncode({'id':id,'name':item.name,'size':bytes.length,'index':i,'total':total,'data':encoded.substring(a,b)});
+    _dc!.send(RTCDataChannelMessage('NEXUS_MEDIA:$packet'));
+    item.progress=(i+1)/total;
+    item.sentBytes=((i+1)*bytes.length/total).round();
+    final elapsed=DateTime.now().difference(item.startedAt!).inMilliseconds/1000;
+    if(elapsed>0)item.speedBps=item.sentBytes/elapsed;
+    if(mounted)setState((){});
+    await Future<void>.delayed(const Duration(milliseconds:8));
+  }
+  item.bytes=Uint8List.fromList(bytes);
+  item.complete=true;
+  item.filePath=await _persistMedia(item.name,item.bytes!);
+  _pendingOutgoing.remove(id);
+  if(mounted)setState((){});
+  await _saveMediaRecord(item,item.filePath!);
  }
  void _receiveChunk(String raw){
   try{
@@ -750,8 +861,9 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     if(total<1||index<0||index>=total)return;
     final t=_incoming.putIfAbsent(id,(){
       final incoming = _IncomingTransfer(p['name'] as String,p['size'] as int,total);
-      final visible = _TransferMessage(incoming.name,incoming.size,false)..progress=0;
-      _transfers.add(visible);
+      final visible = _transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null)
+          ?? (_TransferMessage(incoming.name,incoming.size,false)..id=id..progress=0);
+      if(!_transfers.contains(visible))_transfers.add(visible);
       incoming.visibleItem = visible;
       return incoming;
     });
@@ -769,6 +881,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
       item
         ..bytes=bytes
         ..complete=true
+        ..requested=true
         ..progress=1;
       _incoming.remove(id);
       _persistMedia(t.name,bytes).then((path)async{
@@ -823,25 +936,50 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     _snack('Audio playback failed: $e');
   }
  }
- Future<void> _showMessageActions(String body) async {
+ Future<void> _showMessageActions(Map<String,Object?> message) async {
+  final body=message['body'] as String? ?? '';
+  final id=message['id'] as int?;
+  final mine=(message['mine'] as int? ?? 0)==1;
   final action = await showModalBottomSheet<String>(
-    context: context,
-    backgroundColor: const Color(0xff17212b),
-    builder: (sheetContext) => SafeArea(
-      child: Wrap(children: [
-        ListTile(leading: const Icon(Icons.reply_rounded), title: const Text('Reply'), onTap: () => Navigator.pop(sheetContext, 'reply')),
-        ListTile(leading: const Icon(Icons.copy_rounded), title: const Text('Copy'), onTap: () => Navigator.pop(sheetContext, 'copy')),
-        ListTile(leading: const Icon(Icons.share_rounded), title: const Text('Share text'), onTap: () => Navigator.pop(sheetContext, 'share')),
-      ]),
-    ),
+    context: context, backgroundColor: const Color(0xff17212b),
+    builder: (sheetContext) => SafeArea(child: Wrap(children: [
+      ListTile(leading: const Icon(Icons.reply_rounded), title: const Text('Reply'), onTap: () => Navigator.pop(sheetContext, 'reply')),
+      ListTile(leading: const Icon(Icons.copy_rounded), title: const Text('Copy'), onTap: () => Navigator.pop(sheetContext, 'copy')),
+      ListTile(leading: const Icon(Icons.share_rounded), title: const Text('Forward / share'), onTap: () => Navigator.pop(sheetContext, 'share')),
+      if(mine) ListTile(leading: const Icon(Icons.edit_rounded), title: const Text('Edit'), onTap: () => Navigator.pop(sheetContext, 'edit')),
+      ListTile(leading: const Icon(Icons.emoji_emotions_outlined), title: const Text('React'), onTap: () => Navigator.pop(sheetContext, 'react')),
+      if(mine) ListTile(leading: const Icon(Icons.delete_outline,color: Colors.redAccent), title: const Text('Delete'), onTap: () => Navigator.pop(sheetContext, 'delete')),
+    ])),
   );
   if (!mounted || action == null) return;
   if (action == 'reply') setState(() => _replyTo = body);
-  if (action == 'copy') {
-    await Clipboard.setData(ClipboardData(text: body));
-    _snack('Message copied');
-  }
+  if (action == 'copy') { await Clipboard.setData(ClipboardData(text: body)); _snack('Message copied'); }
   if (action == 'share') await Share.share(body);
+  if(id==null)return;
+  if(action=='edit' && mine){
+    final c=TextEditingController(text:body);
+    final updated=await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(
+      title:const Text('Edit message'),content:TextField(controller:c,maxLines:4,decoration:const InputDecoration(border:OutlineInputBorder())),
+      actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('Cancel')),FilledButton(onPressed:()=>Navigator.pop(ctx,c.text.trim()),child:const Text('Save'))]));
+    c.dispose();
+    if(updated!=null&&updated.isNotEmpty){
+      await LocalStore.editMessage(id,updated);
+      if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen)_dc!.send(RTCDataChannelMessage('NEXUS_MESSAGE_EDIT:${jsonEncode({'id':id,'body':updated})}'));
+      await _load();
+    }
+  } else if(action=='delete' && mine){
+    await LocalStore.deleteMessage(id);
+    if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen)_dc!.send(RTCDataChannelMessage('NEXUS_MESSAGE_DELETE:${jsonEncode({'id':id})}'));
+    await _load();
+  } else if(action=='react'){
+    final reaction=await showModalBottomSheet<String>(context:context,builder:(ctx)=>Wrap(
+      alignment:WrapAlignment.spaceEvenly,children:['👍','❤️','😂','😮','😢','🔥'].map((e)=>TextButton(onPressed:()=>Navigator.pop(ctx,e),child:Text(e,style:const TextStyle(fontSize:25)))).toList()));
+    if(reaction!=null){
+      await LocalStore.reactMessage(id,reaction);
+      if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen)_dc!.send(RTCDataChannelMessage('NEXUS_MESSAGE_REACTION:${jsonEncode({'id':id,'reaction':reaction})}'));
+      await _load();
+    }
+  }
  }
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{final quote=_replyTo;final packet=jsonEncode({'type':'nexus_text_v1','body':t,'replyBody':quote});_dc!.send(RTCDataChannelMessage(packet));await LocalStore.addMessage(widget.chatId,t,true,replyBody:quote);_input.clear();setState(()=>_replyTo=null);await _load();}catch(e){_snack('Send failed: $e');}}
  String _deepLinkForCurrentConfig() {
@@ -1156,7 +1294,7 @@ Widget build(BuildContext context) {
                   return Align(
                     alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
                     child: GestureDetector(
-                      onLongPress: () => _showMessageActions(body),
+                      onLongPress: () => _showMessageActions(m),
                       child: Container(
                         constraints: BoxConstraints(
                           maxWidth: MediaQuery.of(context).size.width * .80,
@@ -1179,6 +1317,8 @@ Widget build(BuildContext context) {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
+                            if ((m['reaction'] as String?)?.isNotEmpty == true)
+                              Align(alignment: Alignment.centerRight, child: Text(m['reaction'] as String, style: const TextStyle(fontSize:18))),
                             if (reply?.isNotEmpty == true)
                               Container(
                                 width: double.infinity,
@@ -1193,7 +1333,7 @@ Widget build(BuildContext context) {
                                   maxLines: 2, overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(fontSize: 12, color: Color(0xffc5e8fa))),
                               ),
-                            Text(body, style: const TextStyle(fontSize: 15, height: 1.32)),
+                            Text('${body}${(m['edited'] as int? ?? 0)==1 ? '  (edited)' : ''}', style: const TextStyle(fontSize: 15, height: 1.32)),
                             const SizedBox(height: 3),
                             Align(
                               alignment: Alignment.bottomRight,
@@ -1257,10 +1397,10 @@ Widget build(BuildContext context) {
                                     const SizedBox(height: 3),
                                     Text(
                                       m.complete ? '${(m.size / 1024).toStringAsFixed(1)} KB'
-                                          : 'Receiving / sending ${(m.progress * 100).toStringAsFixed(0)}%',
+                                          : (!m.mine && !m.requested ? 'File available · tap download' : '${m.paused ? 'Paused' : 'Transferring ${(m.progress * 100).toStringAsFixed(0)}%'}${m.speedBps>0 ? ' · ${(m.speedBps/1024).toStringAsFixed(1)} KB/s' : ''}'),
                                       style: const TextStyle(fontSize: 11, color: Colors.white60),
                                     ),
-                                    if (!m.complete) ...[
+                                    if (!m.complete && (m.mine || m.requested)) ...[
                                       const SizedBox(height: 5),
                                       ClipRRect(
                                         borderRadius: BorderRadius.circular(5),
@@ -1271,6 +1411,27 @@ Widget build(BuildContext context) {
                                 ),
                               ),
                             ),
+                            if (!m.complete && (m.mine || m.requested))
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: m.paused ? 'Resume' : 'Pause',
+                                onPressed: () => _controlTransfer(m,m.paused?'resume':'pause'),
+                                icon: Icon(m.paused ? Icons.play_arrow_rounded : Icons.pause_rounded,color: Colors.white70),
+                              ),
+                            if (!m.complete && (m.mine || m.requested))
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: 'Cancel transfer',
+                                onPressed: () => _controlTransfer(m,'cancel'),
+                                icon: const Icon(Icons.close_rounded,color: Colors.redAccent),
+                              ),
+                            if (!m.mine && !m.complete && !m.requested)
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: 'Download file',
+                                onPressed: () => _requestFile(m),
+                                icon: const Icon(Icons.download_rounded, color: Colors.white70),
+                              ),
                             if (m.complete)
                               IconButton(
                                 visualDensity: VisualDensity.compact,
@@ -1374,7 +1535,7 @@ Widget build(BuildContext context) {
 }
 
 class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _TransferMessage? visibleItem; _IncomingTransfer(this.name,this.size,this.total); }
-class _TransferMessage { final String name; final int size; final bool mine; Uint8List? bytes; String? filePath; double progress=0; bool complete=false; _TransferMessage(this.name,this.size,this.mine); }
+class _TransferMessage { final String name; final int size; final bool mine; String? id; Uint8List? bytes; String? filePath; double progress=0; bool complete=false; bool requested=false; bool paused=false; bool cancelled=false; double speedBps=0; DateTime? startedAt; int sentBytes=0; _TransferMessage(this.name,this.size,this.mine); }
 
 class _ChatConnection { final RTCPeerConnection pc; final RTCDataChannel? dc; const _ChatConnection(this.pc,this.dc); }
 
