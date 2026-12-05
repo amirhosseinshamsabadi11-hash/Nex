@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:record/record.dart';
 
 void main() => runApp(const NexusApp());
 
@@ -33,10 +34,11 @@ class LocalStore {
   static Future<Database> get db async {
     if (_db != null) return _db!;
     final path = '${await getDatabasesPath()}/nexus_local.db';
-    _db = await openDatabase(path, version: 4, onCreate: (d, v) async {
+    _db = await openDatabase(path, version: 5, onCreate: (d, v) async {
       await d.execute('CREATE TABLE profile (id INTEGER PRIMARY KEY, name TEXT NOT NULL, avatar TEXT)');
       await d.execute('CREATE TABLE chats (id TEXT PRIMARY KEY, name TEXT NOT NULL, created INTEGER NOT NULL, invite TEXT)');
       await d.execute('CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chatId TEXT NOT NULL, body TEXT NOT NULL, mine INTEGER NOT NULL, created INTEGER NOT NULL, replyBody TEXT, edited INTEGER NOT NULL DEFAULT 0, reaction TEXT)');
+      await d.execute('CREATE TABLE transfers (id TEXT PRIMARY KEY, chatId TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL, sourcePath TEXT, tempPath TEXT, receivedBytes INTEGER NOT NULL DEFAULT 0, totalChunks INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, updated INTEGER NOT NULL)');
       await d.insert('profile', {'id': 1, 'name': 'Nexus User', 'avatar': null});
     }, onUpgrade: (d, oldVersion, newVersion) async {
       if (oldVersion < 2) await d.execute('ALTER TABLE messages ADD COLUMN replyBody TEXT');
@@ -44,6 +46,9 @@ class LocalStore {
       if (oldVersion < 4) {
         await d.execute('ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
         await d.execute('ALTER TABLE messages ADD COLUMN reaction TEXT');
+      }
+      if (oldVersion < 5) {
+        await d.execute('CREATE TABLE transfers (id TEXT PRIMARY KEY, chatId TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, mine INTEGER NOT NULL, sourcePath TEXT, tempPath TEXT, receivedBytes INTEGER NOT NULL DEFAULT 0, totalChunks INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, updated INTEGER NOT NULL)');
       }
     });
     return _db!;
@@ -59,6 +64,17 @@ class LocalStore {
   static Future<void> editMessage(int id,String body) async => (await db).update('messages',{'body':body,'edited':1},where:'id=?',whereArgs:[id]);
   static Future<void> deleteMessage(int id) async => (await db).delete('messages',where:'id=?',whereArgs:[id]);
   static Future<void> reactMessage(int id,String? reaction) async => (await db).update('messages',{'reaction':reaction},where:'id=?',whereArgs:[id]);
+  static Future<void> saveTransfer(Map<String,Object?> row) async {
+    await (await db).insert('transfers', row, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+  static Future<void> updateTransfer(String id, Map<String,Object?> values) async {
+    await (await db).update('transfers', values, where: 'id=?', whereArgs: [id]);
+  }
+  static Future<List<Map<String,Object?>>> transfers(String chatId) async =>
+      (await db).query('transfers', where: 'chatId=?', whereArgs: [chatId], orderBy: 'updated');
+  static Future<void> removeTransfer(String id) async =>
+      (await db).delete('transfers', where: 'id=?', whereArgs: [id]);
+
   static Future<Map<String,dynamic>> export() async {
     final d=await db;
     return {'format':'nexus-local-backup-v1','profile':await profileData(),'chats':await d.query('chats'),'messages':await d.query('messages')};
@@ -572,6 +588,12 @@ class _ConversationPageState extends State<ConversationPage>{
   static final Map<String, _ChatConnection> _connections = {};
   static final Map<String, String> _sessionChats = {};
   RTCPeerConnection? _pc;RTCDataChannel? _dc; final Map<String,_IncomingTransfer> _incoming={}; final Map<String,Uint8List> _pendingOutgoing={}; final List<_TransferMessage> _transfers=[]; static const int _chunkChars=12000;final _input=TextEditingController();final _link=TextEditingController();final _scroll=ScrollController();final _messageSearch=TextEditingController();bool _searchingMessages=false;String _messageQuery='';List<Map<String,Object?>> _messages=[];String _status='Not connected';bool _busy=false; String? _replyTo; _TransferMessage? _activeAudio; final AudioPlayer _topPlayer=AudioPlayer(); bool _topPlaying=false;int _hostCandidates=0, _srflxCandidates=0, _relayCandidates=0, _otherCandidates=0;
+  final AudioRecorder _recorder = AudioRecorder();
+  bool _recordingVoice = false;
+  DateTime? _recordingStarted;
+  MediaStream? _localAudioStream;
+  bool _callActive = false;
+  bool _callMuted = false;
   String _iceState='new', _gatheringState='new', _connectionState='new';
   static const Map<String, dynamic> _config = {
     'iceServers': [
@@ -911,22 +933,33 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     final name=p['name'] as String; final size=p['size'] as int;
     if(total<1||index<0||index>=total||size<0||size>2*1024*1024*1024)return;
     const chunkBytes=9000;
-    var incoming=_incoming[id];
-    if(incoming==null){
-      final dir=await getApplicationSupportDirectory(); final transferDir=Directory('${dir.path}/nexus_incomplete/${widget.chatId}');
+    late final _IncomingTransfer incoming;
+    final existing=_incoming[id];
+    if(existing!=null){
+      incoming=existing;
+    } else {
+      final dir=await getApplicationSupportDirectory();
+      final transferDir=Directory('${dir.path}/nexus_incomplete/${widget.chatId}');
       await transferDir.create(recursive:true);
       final path='${transferDir.path}/$id.part';
-      final file=File(path);if(!await file.exists())await file.create(recursive:true);
+      final file=File(path);
+      if(!await file.exists()) await file.create(recursive:true);
       final persisted=await LocalStore.transfers(widget.chatId);
       final old=persisted.where((r)=>r['id']==id).toList();
       final already=old.isEmpty?0:(old.first['receivedBytes'] as int? ?? 0);
-      incoming=_IncomingTransfer(name,size,total,path)..received=already;_incoming[id]=incoming;
-      final visible=_transfers.where((x)=>x.id==id).cast<_TransferMessage?>().firstWhere((x)=>x!=null,orElse:()=>null)
-        ?? (_TransferMessage(name,size,false)..id=id..filePath=path..requested=true);
-      visible.filePath=path;visible.requested=true;visible.sentBytes=incoming.received;
-      if(!_transfers.contains(visible))_transfers.add(visible);
-      incoming.visibleItem=visible;
-      await _persistTransfer(visible,status:'receiving',received:0,totalChunks:total);
+      final created=_IncomingTransfer(name,size,total,path)..received=already;
+      _incoming[id]=created;
+      final matches=_transfers.where((x)=>x.id==id);
+      final visible=matches.isEmpty
+          ? (_TransferMessage(name,size,false)..id=id..filePath=path..requested=true)
+          : matches.first;
+      visible.filePath=path;
+      visible.requested=true;
+      visible.sentBytes=created.received;
+      if(!_transfers.contains(visible)) _transfers.add(visible);
+      created.visibleItem=visible;
+      incoming=created;
+      await _persistTransfer(visible,status:'receiving',received:already,totalChunks:total);
     }
     final chunk=base64Decode(p['data'] as String);
     final raf=await File(incoming.path).open(mode:FileMode.append);
@@ -1068,7 +1101,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
       if(!await _recorder.hasPermission()){_snack('Microphone permission denied');return;}
       final dir=await getTemporaryDirectory();
       final path='${dir.path}/nexus-voice-${DateTime.now().microsecondsSinceEpoch}.m4a';
-      await _recorder.start(const RecordConfig(encoder:AudioEncoder.aacLc,bitRate:64000,sampleRate:24000),path:path);
+      await _recorder.start(RecordConfig(encoder:AudioEncoder.aacLc,bitRate:64000,sampleRate:24000),path:path);
       setState((){_recordingVoice=true;_recordingStarted=DateTime.now();});
       return;
     }
@@ -1131,7 +1164,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
  Future<void> _copy()async{await Clipboard.setData(ClipboardData(text:_link.text));_snack('Copied');}
  void _snack(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
  Future<void> _close()async{_connections.remove(widget.chatId);try{await _dc?.close();}catch(_){}try{await _pc?.close();}catch(_){} _dc=null;_pc=null;if(mounted)_statusSet('Not connected');}
- @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_topPlayer.dispose();_recorder.dispose();for(final t in _localAudioStream?.getTracks()??<MediaStreamTrack>[]){t.stop();}_localAudioStream?.dispose();super.dispose();}
+ @override void dispose(){_input.dispose();_link.dispose();_scroll.dispose();_topPlayer.dispose();unawaited(_recorder.dispose());for(final t in _localAudioStream?.getTracks()??<MediaStreamTrack>[]){t.stop();}_localAudioStream?.dispose();super.dispose();}
  @override
 Widget build(BuildContext context) {
   const bg = Color(0xff0e1621);
@@ -1687,8 +1720,8 @@ Widget build(BuildContext context) {
 }
 }
 
-class _IncomingTransfer { final String name; final int size,total; final Map<int,String> parts={}; double progress=0; _TransferMessage? visibleItem; _IncomingTransfer(this.name,this.size,this.total); }
-class _TransferMessage { final String name; final int size; final bool mine; String? id; Uint8List? bytes; String? filePath; double progress=0; bool complete=false; bool requested=false; bool paused=false; bool cancelled=false; double speedBps=0; DateTime? startedAt; int sentBytes=0; _TransferMessage(this.name,this.size,this.mine); }
+class _IncomingTransfer { final String name; final int size,total; final String path; int received=0; _TransferMessage? visibleItem; _IncomingTransfer(this.name,this.size,this.total,this.path); }
+class _TransferMessage { final String name; final int size; final bool mine; String? id; Uint8List? bytes; String? filePath; String? sourcePath; double progress=0; bool complete=false; bool requested=false; bool paused=false; bool cancelled=false; bool queued=false; double speedBps=0; DateTime? startedAt; int sentBytes=0; _TransferMessage(this.name,this.size,this.mine); }
 
 class _ChatConnection { final RTCPeerConnection pc; final RTCDataChannel? dc; const _ChatConnection(this.pc,this.dc); }
 
