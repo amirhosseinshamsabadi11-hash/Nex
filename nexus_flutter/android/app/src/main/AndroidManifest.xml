@@ -1,8 +1,17 @@
+
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Network permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- Camera and audio permissions -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Storage permission for Android 12 and below -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
@@ -25,13 +34,13 @@
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme" />
 
-            <!-- اجرای عادی برنامه از لانچر؛ بدون تغییر حفظ شده است -->
+            <!-- App launcher -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- دریافت لینک‌های اختصاصی Nexus مانند nexus://invite/... و nexus://answer/... -->
+            <!-- Nexus deep links -->
             <intent-filter android:label="Nexus links">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -39,25 +48,26 @@
                 <data android:scheme="nexus" />
             </intent-filter>
 
-            <!-- Open .nexus files shared from Telegram, WhatsApp, browsers or file managers.
-                 The app validates the extension and the internal packet before importing. -->
+            <!-- Open Nexus configuration files -->
             <intent-filter android:label="Open Nexus configuration">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" android:mimeType="application/x-nexus" />
             </intent-filter>
+
             <intent-filter android:label="Open Nexus configuration">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:scheme="content" android:mimeType="application/octet-stream" />
             </intent-filter>
 
-            <!-- Also accept a Nexus configuration sent through Android Share. -->
+            <!-- Share Nexus configuration -->
             <intent-filter android:label="Share Nexus configuration">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/x-nexus" />
             </intent-filter>
+
             <intent-filter android:label="Share Nexus configuration">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
