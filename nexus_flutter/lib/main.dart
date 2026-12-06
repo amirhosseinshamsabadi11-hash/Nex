@@ -848,7 +848,7 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
         );
         if (accepted != true) return;
       }
-      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));if(p['call']=='audio'){_localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}setState(()=>_callActive=true);}final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sid':p['sid'],'sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
+      setState(()=>_busy=true);await _peer();await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));if(p['call']=='audio'){if(_localAudioStream==null||_localAudioStream!.getAudioTracks().every((t)=>t.enabled==false)){_localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});}for(final track in _localAudioStream!.getAudioTracks()){track.enabled=true;await _pc!.addTrack(track,_localAudioStream!);} _callMuted=false;setState(()=>_callActive=true);}final a=await _pc!.createAnswer();await _pc!.setLocalDescription(a);await _waitIce();final l=await _pc!.getLocalDescription();_link.text=_pack({'kind':'answer','sid':p['sid'],'sdp':l!.sdp,'type':l.type});_statusSet('Answer ready. Export the .nexus file and return it to the inviter.');}catch(e){_snack('Could not accept invite: $e');}finally{if(mounted)setState(()=>_busy=false);}}
  Future<void> _apply()async{try{final p=_unpack(_link.text);if(p['kind']!='answer'||_pc==null)throw Exception('Create an invite first');await _pc!.setRemoteDescription(RTCSessionDescription(p['sdp'],p['type']));_statusSet('Answer applied. Waiting for direct ICE connectivity...');}catch(e){_snack('Could not apply answer: $e');}}
  Future<void> _pickFile() async {
   if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connect before sending a file');return;}
@@ -1122,8 +1122,14 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
  Future<void> _startAudioCall() async {
   try {
     if(_pc==null)await _peer();
-    _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
-    for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}
+    // Keep the microphone track alive between calls. Reusing the negotiated
+    // sender avoids adding a second audio m-line on every subsequent call.
+    if(_localAudioStream==null || _localAudioStream!.getAudioTracks().isEmpty){
+      _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
+      for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}
+    }
+    for(final track in _localAudioStream!.getAudioTracks()){track.enabled=true;}
+    _callMuted=false;
     final offer=await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);await _waitIce();
     final local=await _pc!.getLocalDescription();
@@ -1138,8 +1144,12 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   if(mounted)setState((){});
  }
  Future<void> _endAudioCall() async {
-  try{for(final t in _localAudioStream?.getTracks()??<MediaStreamTrack>[]){await t.stop();}await _localAudioStream?.dispose();}catch(_){}
-  _localAudioStream=null;setState(()=>_callActive=false);
+  // Do not stop/dispose negotiated tracks here: the peer connection keeps
+  // their senders. Muting the tracks ends the conversation while allowing
+  // another call to reuse the same WebRTC audio transceiver.
+  for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
+  _callMuted=false;
+  if(mounted)setState(()=>_callActive=false);
  }
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{final quote=_replyTo;final packet=jsonEncode({'type':'nexus_text_v1','body':t,'replyBody':quote});_dc!.send(RTCDataChannelMessage(packet));await LocalStore.addMessage(widget.chatId,t,true,replyBody:quote);_input.clear();setState(()=>_replyTo=null);await _load();}catch(e){_snack('Send failed: $e');}}
  String _deepLinkForCurrentConfig() {
