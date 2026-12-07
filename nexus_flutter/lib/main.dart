@@ -1201,7 +1201,8 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     }
     final audioTracks=_localAudioStream!.getAudioTracks();
     for(final track in audioTracks){track.enabled=true;}
-    final hasAudioSender=_pc!.getSenders().any((sender)=>sender.track?.kind=='audio');
+    final senders = await _pc!.getSenders();
+    final hasAudioSender = senders.any((sender) => sender.track?.kind == 'audio');
     if(!hasAudioSender){for(final track in audioTracks){await _pc!.addTrack(track,_localAudioStream!);}}
     _callMuted=false;
     final answer=await _pc!.createAnswer();
@@ -1226,7 +1227,8 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     }
     final audioTracks=_localAudioStream!.getAudioTracks();
     for(final track in audioTracks){track.enabled=true;}
-    final hasAudioSender=_pc!.getSenders().any((sender)=>sender.track?.kind=='audio');
+    final senders = await _pc!.getSenders();
+    final hasAudioSender = senders.any((sender) => sender.track?.kind == 'audio');
     if(!hasAudioSender){for(final track in audioTracks){await _pc!.addTrack(track,_localAudioStream!);}}
     _callMuted=false;
     final offer=await _pc!.createOffer();
