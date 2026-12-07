@@ -689,6 +689,13 @@ class _ConversationPageState extends State<ConversationPage>{
   d.onDataChannelState=(s)=>_statusSet('Data channel: ${s.name}');
   d.onMessage=(m)async{
     if(m.isBinary)return;
+    // A hangup is a peer-to-peer control message. End locally without
+    // echoing another hangup back to the caller.
+    if(m.text.startsWith('NEXUS_CALL_END:')){
+      await _endAudioCall(notifyPeer:false);
+      _statusSet('The other user ended the audio call');
+      return;
+    }
     if(m.text.startsWith('NEXUS_MEDIA:')){await _receiveChunk(m.text.substring(12));return;}
     if(m.text.startsWith('NEXUS_FILE_OFFER:')){
       try {
@@ -1143,10 +1150,14 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=!_callMuted;}
   if(mounted)setState((){});
  }
- Future<void> _endAudioCall() async {
-  // Do not stop/dispose negotiated tracks here: the peer connection keeps
-  // their senders. Muting the tracks ends the conversation while allowing
-  // another call to reuse the same WebRTC audio transceiver.
+ Future<void> _endAudioCall({bool notifyPeer=true}) async {
+  // Notify the remote device before muting locally. Keep the negotiated
+  // audio track/transceiver alive so a later call can reuse the connection.
+  if(notifyPeer && _dc?.state==RTCDataChannelState.RTCDataChannelOpen){
+    try {
+      _dc!.send(RTCDataChannelMessage('NEXUS_CALL_END:${DateTime.now().microsecondsSinceEpoch}'));
+    } catch(e) { debugPrint('Could not send call-end signal: $e'); }
+  }
   for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
   _callMuted=false;
   if(mounted)setState(()=>_callActive=false);
