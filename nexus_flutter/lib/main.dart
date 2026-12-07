@@ -716,6 +716,10 @@ class _ConversationPageState extends State<ConversationPage>{
         final packet=jsonDecode(m.text.substring('NEXUS_CALL_ANSWER:'.length)) as Map<String,dynamic>;
         if(packet['id']==_activeCallId && _pc!=null){
           await _pc!.setRemoteDescription(RTCSessionDescription(packet['sdp'] as String, packet['type'] as String));
+          // The caller's microphone must remain disabled while the call is
+          // ringing. Enable it only after the callee has accepted and sent
+          // the matching call answer.
+          for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=true;}
           _callMuted=false;
           if(mounted)setState(()=>_callActive=true);
           _statusSet('Audio call connected');
@@ -1226,7 +1230,10 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
       _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
     }
     final audioTracks=_localAudioStream!.getAudioTracks();
-    for(final track in audioTracks){track.enabled=true;}
+    // Keep the microphone muted throughout the ringing phase. The audio
+    // sender can be negotiated in the offer, but no caller audio is emitted
+    // until a matching NEXUS_CALL_ANSWER is received.
+    for(final track in audioTracks){track.enabled=false;}
     final senders = await _pc!.getSenders();
     final hasAudioSender = senders.any((sender) => sender.track?.kind == 'audio');
     if(!hasAudioSender){for(final track in audioTracks){await _pc!.addTrack(track,_localAudioStream!);}}
