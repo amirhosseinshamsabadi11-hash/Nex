@@ -594,6 +594,9 @@ class _ConversationPageState extends State<ConversationPage>{
   MediaStream? _localAudioStream;
   bool _callActive = false;
   bool _callMuted = false;
+  Map<String, dynamic>? _pendingCallOffer;
+  bool _incomingCallDialogOpen = false;
+  String? _activeCallId;
   String _iceState='new', _gatheringState='new', _connectionState='new';
   static const Map<String, dynamic> _config = {
     'iceServers': [
@@ -694,6 +697,37 @@ class _ConversationPageState extends State<ConversationPage>{
     if(m.text.startsWith('NEXUS_CALL_END:')){
       await _endAudioCall(notifyPeer:false);
       _statusSet('The other user ended the audio call');
+      return;
+    }
+    if(m.text.startsWith('NEXUS_CALL_OFFER:')){
+      try {
+        final packet=jsonDecode(m.text.substring('NEXUS_CALL_OFFER:'.length)) as Map<String,dynamic>;
+        if(_callActive || _pendingCallOffer!=null){
+          _dc?.send(RTCDataChannelMessage('NEXUS_CALL_REJECT:${jsonEncode({'id':packet['id'],'reason':'busy'})}'));
+        } else {
+          _pendingCallOffer=packet;
+          _showIncomingCallDialog();
+        }
+      } catch(e){debugPrint('Invalid incoming call offer: $e');}
+      return;
+    }
+    if(m.text.startsWith('NEXUS_CALL_ANSWER:')){
+      try {
+        final packet=jsonDecode(m.text.substring('NEXUS_CALL_ANSWER:'.length)) as Map<String,dynamic>;
+        if(packet['id']==_activeCallId && _pc!=null){
+          await _pc!.setRemoteDescription(RTCSessionDescription(packet['sdp'] as String, packet['type'] as String));
+          _callMuted=false;
+          if(mounted)setState(()=>_callActive=true);
+          _statusSet('Audio call connected');
+        }
+      } catch(e){_snack('Could not accept call: $e');}
+      return;
+    }
+    if(m.text.startsWith('NEXUS_CALL_REJECT:')){
+      _activeCallId=null;
+      for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
+      if(mounted)setState(()=>_callActive=false);
+      _snack('The other user declined or is busy');
       return;
     }
     if(m.text.startsWith('NEXUS_MEDIA:')){await _receiveChunk(m.text.substring(12));return;}
@@ -1126,24 +1160,90 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     await _load();
   }catch(e){_recordingVoice=false;if(mounted)setState((){});_snack('Voice recording failed: $e');}
  }
- Future<void> _startAudioCall() async {
+ void _showIncomingCallDialog() {
+  if(!mounted || _incomingCallDialogOpen || _pendingCallOffer==null)return;
+  _incomingCallDialogOpen=true;
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    if(!mounted || _pendingCallOffer==null){_incomingCallDialogOpen=false;return;}
+    final packet=_pendingCallOffer!;
+    final caller=(packet['name'] as String?)?.trim();
+    final accepted=await showDialog<bool>(
+      context:context,
+      barrierDismissible:false,
+      builder:(dialogContext)=>AlertDialog(
+        title:const Text('Incoming audio call'),
+        content:Row(children:[
+          const CircleAvatar(child:Icon(Icons.call_rounded)),
+          const SizedBox(width:12),
+          Expanded(child:Text('${caller?.isNotEmpty==true?caller:'Nexus user'} is calling you')),
+        ]),
+        actions:[
+          TextButton(onPressed:()=>Navigator.pop(dialogContext,false),child:const Text('Decline')),
+          FilledButton.icon(onPressed:()=>Navigator.pop(dialogContext,true),icon:const Icon(Icons.call),label:const Text('Accept')),
+        ],
+      ),
+    );
+    _incomingCallDialogOpen=false;
+    if(!mounted)return;
+    if(identical(_pendingCallOffer,packet))_pendingCallOffer=null;
+    if(accepted==true){await _acceptIncomingAudioCall(packet);}
+    else if(_dc?.state==RTCDataChannelState.RTCDataChannelOpen){
+      _dc!.send(RTCDataChannelMessage('NEXUS_CALL_REJECT:${jsonEncode({'id':packet['id'],'reason':'declined'})}'));
+    }
+  });
+ }
+ Future<void> _acceptIncomingAudioCall(Map<String,dynamic> packet) async {
   try {
-    if(_pc==null)await _peer();
-    // Keep the microphone track alive between calls. Reusing the negotiated
-    // sender avoids adding a second audio m-line on every subsequent call.
+    if(_pc==null || _dc?.state!=RTCDataChannelState.RTCDataChannelOpen)throw Exception('Chat connection is not available');
+    await _pc!.setRemoteDescription(RTCSessionDescription(packet['sdp'] as String,packet['type'] as String));
     if(_localAudioStream==null || _localAudioStream!.getAudioTracks().isEmpty){
       _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
-      for(final track in _localAudioStream!.getAudioTracks()){await _pc!.addTrack(track,_localAudioStream!);}
     }
-    for(final track in _localAudioStream!.getAudioTracks()){track.enabled=true;}
+    final audioTracks=_localAudioStream!.getAudioTracks();
+    for(final track in audioTracks){track.enabled=true;}
+    final hasAudioSender=_pc!.getSenders().any((sender)=>sender.track?.kind=='audio');
+    if(!hasAudioSender){for(final track in audioTracks){await _pc!.addTrack(track,_localAudioStream!);}}
+    _callMuted=false;
+    final answer=await _pc!.createAnswer();
+    await _pc!.setLocalDescription(answer);
+    await _waitIce();
+    final local=await _pc!.getLocalDescription();
+    _activeCallId=packet['id'] as String?;
+    _dc!.send(RTCDataChannelMessage('NEXUS_CALL_ANSWER:${jsonEncode({'id':_activeCallId,'sdp':local!.sdp,'type':local.type})}'));
+    if(mounted)setState(()=>_callActive=true);
+    _statusSet('Audio call connected');
+  } catch(e){
+    _snack('Could not accept audio call: $e');
+    try{_dc?.send(RTCDataChannelMessage('NEXUS_CALL_REJECT:${jsonEncode({'id':packet['id'],'reason':'error'})}'));}catch(_){}
+  }
+ }
+ Future<void> _startAudioCall() async {
+  try {
+    if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen || _pc==null){_snack('Connect to the other user before calling');return;}
+    if(_callActive || _activeCallId!=null){_snack('A call is already in progress');return;}
+    if(_localAudioStream==null || _localAudioStream!.getAudioTracks().isEmpty){
+      _localAudioStream=await navigator.mediaDevices.getUserMedia({'audio':true,'video':false});
+    }
+    final audioTracks=_localAudioStream!.getAudioTracks();
+    for(final track in audioTracks){track.enabled=true;}
+    final hasAudioSender=_pc!.getSenders().any((sender)=>sender.track?.kind=='audio');
+    if(!hasAudioSender){for(final track in audioTracks){await _pc!.addTrack(track,_localAudioStream!);}}
     _callMuted=false;
     final offer=await _pc!.createOffer();
-    await _pc!.setLocalDescription(offer);await _waitIce();
+    await _pc!.setLocalDescription(offer);
+    await _waitIce();
     final local=await _pc!.getLocalDescription();
-    _link.text=_pack({'kind':'offer','sid':DateTime.now().microsecondsSinceEpoch.toString(),'sdp':local!.sdp,'type':local.type,'call':'audio'});
-    setState(()=>_callActive=true);
-    _snack('Audio call offer created. Share the Nexus connection config with the peer.');
-  }catch(e){_snack('Could not start audio call: $e');}
+    final callId=DateTime.now().microsecondsSinceEpoch.toString();
+    _activeCallId=callId;
+    final profile=await LocalStore.profileData();
+    _dc!.send(RTCDataChannelMessage('NEXUS_CALL_OFFER:${jsonEncode({'id':callId,'sdp':local!.sdp,'type':local.type,'name':profile['name']??'Nexus user'})}'));
+    _statusSet('Calling ${widget.chatName}…');
+    _snack('Calling… waiting for the other user to answer');
+  }catch(e){
+    _activeCallId=null;
+    for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
+    _snack('Could not start audio call: $e');
+  }
  }
  Future<void> _toggleCallMute() async {
   _callMuted=!_callMuted;
@@ -1160,6 +1260,8 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
   }
   for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
   _callMuted=false;
+  _activeCallId=null;
+  _pendingCallOffer=null;
   if(mounted)setState(()=>_callActive=false);
  }
  Future<void> _send()async{final t=_input.text.trim();if(t.isEmpty)return;if(_dc?.state!=RTCDataChannelState.RTCDataChannelOpen){_snack('Connection is not open');return;}try{final quote=_replyTo;final packet=jsonEncode({'type':'nexus_text_v1','body':t,'replyBody':quote});_dc!.send(RTCDataChannelMessage(packet));await LocalStore.addMessage(widget.chatId,t,true,replyBody:quote);_input.clear();setState(()=>_replyTo=null);await _load();}catch(e){_snack('Send failed: $e');}}
@@ -1693,10 +1795,10 @@ Widget build(BuildContext context) {
                   icon: Icon(_recordingVoice ? Icons.stop_circle_rounded : Icons.mic_none_rounded),
                 ),
                 IconButton(
-                  tooltip: _callActive ? 'End audio call' : 'Create audio call offer',
-                  onPressed: _callActive ? _endAudioCall : _startAudioCall,
+                  tooltip: (_callActive || _activeCallId!=null) ? 'End audio call' : 'Call user',
+                  onPressed: (_callActive || _activeCallId!=null) ? _endAudioCall : _startAudioCall,
                   color: _callActive ? Colors.redAccent : Colors.white70,
-                  icon: Icon(_callActive ? Icons.call_end_rounded : Icons.call_rounded),
+                  icon: Icon((_callActive || _activeCallId!=null) ? Icons.call_end_rounded : Icons.call_rounded),
                 ),
                 Expanded(
                   child: Container(
