@@ -715,7 +715,12 @@ class _ConversationPageState extends State<ConversationPage>{
       try {
         final packet=jsonDecode(m.text.substring('NEXUS_CALL_ANSWER:'.length)) as Map<String,dynamic>;
         if(packet['id']==_activeCallId && _pc!=null){
-          await _pc!.setRemoteDescription(RTCSessionDescription(packet['sdp'] as String, packet['type'] as String));
+          final answerSdp=packet['sdp'];
+          final answerType=packet['type'];
+          if(answerSdp is! String || answerSdp.isEmpty || answerType is! String || answerType!='answer'){
+            throw Exception('The other device sent an invalid call answer');
+          }
+          await _pc!.setRemoteDescription(RTCSessionDescription(answerSdp, answerType));
           // The caller's microphone must remain disabled while the call is
           // ringing. Enable it only after the callee has accepted and sent
           // the matching call answer.
@@ -787,13 +792,23 @@ class _ConversationPageState extends State<ConversationPage>{
   };
 }
  Future<void> _waitIce()async{
-   // SDP exchanged in the .nexus file carries the gathered ICE candidates.
-   // This is the non-trickle ICE flow used by the current manual signaling.
+   // On a reused PeerConnection, ICE may still report Complete from the
+   // previous negotiation for a short time after setLocalDescription().
+   // Give the native WebRTC stack a moment to publish the new gathering state
+   // before treating that old Complete value as the result of this call.
+   await Future<void>.delayed(const Duration(milliseconds:350));
+   var sawGathering = false;
    for(var i=0;i<120;i++){
-     if(await _pc?.getIceGatheringState()==RTCIceGatheringState.RTCIceGatheringStateComplete)return;
+     final state = await _pc?.getIceGatheringState();
+     if(state==RTCIceGatheringState.RTCIceGatheringStateGathering) sawGathering=true;
+     if(state==RTCIceGatheringState.RTCIceGatheringStateComplete){
+       // A completed state is usable whether this negotiation reused the
+       // existing ICE transport or gathered a fresh candidate set.
+       return;
+     }
      await Future<void>.delayed(const Duration(milliseconds:250));
    }
-   _statusSet('ICE gathering timed out; some candidates may be missing');
+   _statusSet(sawGathering ? 'ICE gathering timed out; some candidates may be missing' : 'ICE state did not update; continuing with the available SDP candidates');
  }
  String _networkDiagnostics()=>[
    'Nexus Network diagnostics',
@@ -1174,17 +1189,41 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     final accepted=await showDialog<bool>(
       context:context,
       barrierDismissible:false,
-      builder:(dialogContext)=>AlertDialog(
-        title:const Text('Incoming audio call'),
-        content:Row(children:[
-          const CircleAvatar(child:Icon(Icons.call_rounded)),
-          const SizedBox(width:12),
-          Expanded(child:Text('${caller?.isNotEmpty==true?caller:'Nexus user'} is calling you')),
-        ]),
-        actions:[
-          TextButton(onPressed:()=>Navigator.pop(dialogContext,false),child:const Text('Decline')),
-          FilledButton.icon(onPressed:()=>Navigator.pop(dialogContext,true),icon:const Icon(Icons.call),label:const Text('Accept')),
-        ],
+      builder:(dialogContext)=>Dialog(
+        shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(26)),
+        child:Padding(
+          padding:const EdgeInsets.fromLTRB(24,28,24,22),
+          child:Column(
+            mainAxisSize:MainAxisSize.min,
+            children:[
+              Container(
+                width:76,height:76,
+                decoration:BoxDecoration(color:Theme.of(dialogContext).colorScheme.primaryContainer,shape:BoxShape.circle),
+                child:Icon(Icons.call_rounded,size:36,color:Theme.of(dialogContext).colorScheme.onPrimaryContainer),
+              ),
+              const SizedBox(height:18),
+              Text('Incoming audio call',style:Theme.of(dialogContext).textTheme.titleLarge?.copyWith(fontWeight:FontWeight.w700)),
+              const SizedBox(height:8),
+              Text(caller?.isNotEmpty==true?caller!:'Nexus user',style:Theme.of(dialogContext).textTheme.titleMedium,textAlign:TextAlign.center),
+              const SizedBox(height:6),
+              Text('is calling you',style:Theme.of(dialogContext).textTheme.bodyMedium?.copyWith(color:Theme.of(dialogContext).colorScheme.onSurfaceVariant)),
+              const SizedBox(height:26),
+              Row(children:[
+                Expanded(child:OutlinedButton.icon(
+                  style:OutlinedButton.styleFrom(minimumSize:const Size.fromHeight(50),foregroundColor:Theme.of(dialogContext).colorScheme.error),
+                  onPressed:()=>Navigator.pop(dialogContext,false),
+                  icon:const Icon(Icons.call_end_rounded),label:const Text('Decline'),
+                )),
+                const SizedBox(width:12),
+                Expanded(child:FilledButton.icon(
+                  style:FilledButton.styleFrom(minimumSize:const Size.fromHeight(50)),
+                  onPressed:()=>Navigator.pop(dialogContext,true),
+                  icon:const Icon(Icons.call_rounded),label:const Text('Accept'),
+                )),
+              ]),
+            ],
+          ),
+        ),
       ),
     );
     _incomingCallDialogOpen=false;
@@ -1214,10 +1253,14 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     await _waitIce();
     final local=await _pc!.getLocalDescription();
     _activeCallId=packet['id'] as String?;
-    _dc!.send(RTCDataChannelMessage('NEXUS_CALL_ANSWER:${jsonEncode({'id':_activeCallId,'sdp':local!.sdp,'type':local.type})}'));
+    if(local==null || local.sdp==null || local.sdp!.isEmpty)throw Exception('WebRTC did not produce an audio answer');
+    _dc!.send(RTCDataChannelMessage('NEXUS_CALL_ANSWER:${jsonEncode({'id':_activeCallId,'sdp':local.sdp,'type':local.type})}'));
     if(mounted)setState(()=>_callActive=true);
-    _statusSet('Audio call connected');
+    _statusSet('Audio call accepted; establishing media…');
   } catch(e){
+    for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
+    _activeCallId=null;
+    if(mounted)setState(()=>_callActive=false);
     _snack('Could not accept audio call: $e');
     try{_dc?.send(RTCDataChannelMessage('NEXUS_CALL_REJECT:${jsonEncode({'id':packet['id'],'reason':'error'})}'));}catch(_){}
   }
@@ -1246,8 +1289,8 @@ _sessionChats[sessionId] = widget.chatId;_statusSet('Invite ready. Share the .ne
     _activeCallId=callId;
     final profile=await LocalStore.profileData();
     _dc!.send(RTCDataChannelMessage('NEXUS_CALL_OFFER:${jsonEncode({'id':callId,'sdp':local!.sdp,'type':local.type,'name':profile['name']??'Nexus user'})}'));
-    _statusSet('Calling ${widget.chatName}…');
-    _snack('Calling… waiting for the other user to answer');
+    _statusSet('Ringing ${widget.chatName}… waiting for acceptance');
+    _snack('Call request sent. Waiting for the other user to accept.');
   }catch(e){
     _activeCallId=null;
     for(final track in _localAudioStream?.getAudioTracks()??<MediaStreamTrack>[]){track.enabled=false;}
