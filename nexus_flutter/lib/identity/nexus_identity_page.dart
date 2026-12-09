@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
-import 'services/nexus_identity_service.dart';
+import '../services/nexus_identity_service.dart';
 
 class NexusIdentityPage extends StatefulWidget {
   const NexusIdentityPage({super.key});
