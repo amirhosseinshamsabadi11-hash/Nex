@@ -15,6 +15,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:record/record.dart';
+import 'identity/nexus_identity_page.dart';
 
 void main() => runApp(const NexusApp());
 
@@ -457,6 +458,7 @@ class _ChatListPageState extends State<ChatListPage> {
                 },
               ),
               ListTile(leading: const Icon(Icons.person_outline), title: const Text('My profile'), onTap: () { Navigator.pop(context); _profile(); }),
+              ListTile(leading: const Icon(Icons.fingerprint), title: const Text('Nexus identity'), onTap: () { Navigator.pop(context); Navigator.push(context, MaterialPageRoute(builder: (_) => const NexusIdentityPage())); }),
               ListTile(leading: const Icon(Icons.group_outlined), title: const Text('Contacts'), onTap: () => Navigator.pop(context)),
               ListTile(leading: const Icon(Icons.bookmark_border), title: const Text('Saved messages'), onTap: () => Navigator.pop(context)),
               const Divider(),
